@@ -21,6 +21,7 @@
 ;; so straight/package rebuilds never clobber a loaded module.
 (use-package ghostel
   :straight t
+  :blackout "👻"
   :hook (after-init . ghostel-status-indicator-mode)
   :bind (:map ghostel-semi-char-mode-map
               ("C-s" . consult-line)
