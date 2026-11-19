@@ -609,7 +609,27 @@
           (switch_expression            . bg/treesit-fold-range-zig-braces)
           (anonymous_struct_initializer . bg/treesit-fold-range-zig-braces)
           (comment                      . treesit-fold-range-c-like-comment)))
-  (treesit-fold-indicators-mode))
+
+  ;; treesit-fold asks for `treesit-buffer-root-node' without a language,
+  ;; which returns the *first* parser.  Modes with embedded parsers (e.g.
+  ;; zig-ts-mode's Markdown doc comments) put those first, so fold queries
+  ;; get compiled against the wrong grammar.  Use the primary parser.
+  (defun bg/treesit-fold--use-primary-parser (fn &rest args)
+    "Call FN with language-less root-node lookups using the primary parser."
+    (if (not treesit-primary-parser)
+        (apply fn args)
+      (let ((root-node (symbol-function 'treesit-buffer-root-node)))
+        (cl-letf (((symbol-function 'treesit-buffer-root-node)
+                   (lambda (&optional language tag)
+                     (if language
+                         (funcall root-node language tag)
+                       (treesit-parser-root-node treesit-primary-parser)))))
+          (apply fn args)))))
+  (dolist (fn '(treesit-fold-close-all
+                treesit-fold--foldable-node-at-pos
+                treesit-fold-indicators-refresh))
+    (advice-add fn :around #'bg/treesit-fold--use-primary-parser))
+  (global-treesit-fold-indicators-mode 1))
 
 
 (use-package tsx-mode
