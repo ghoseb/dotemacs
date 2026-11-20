@@ -810,22 +810,25 @@ Explicit SOURCES are passed through unchanged."
 
 (use-package popper
   :straight t
-  :after (project)
   :bind (("C-`"   . popper-toggle)
          ("M-`"   . popper-cycle)
          ("C-M-`" . popper-toggle-type))
+  :hook ((after-init . popper-mode)
+         (after-init . popper-echo-mode))
   :custom
   (popper-group-function #'popper-group-by-project)
-  :init
-  (setq popper-reference-buffers
-        '("\\*Messages\\*"
-          "Output\\*$"
-          "\\*Async Shell Command\\*"
-          help-mode
-          helpful-mode
-          compilation-mode))
-  (popper-mode +1)
-  (popper-echo-mode +1))
+  ;; Modes match exactly (not derived modes); ghostel-compile and
+  ;; ghostel-shell-command buffers are matched by name instead.
+  (popper-reference-buffers
+   '("\\*Messages\\*"
+     "Output\\*$"
+     "\\*Async Shell Command\\*"
+     "\\*Ghostel Shell Command\\*"
+     "\\*ghostel-compile\\*"
+     help-mode
+     helpful-mode
+     compilation-mode
+     grep-mode)))
 
 
 (defvar bg--treesit-grammar-dir (expand-file-name "var/tree-sitter/" bg--local-dir)
