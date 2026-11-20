@@ -610,6 +610,28 @@
           (anonymous_struct_initializer . bg/treesit-fold-range-zig-braces)
           (comment                      . treesit-fold-range-c-like-comment)))
 
+  ;; treesit-fold's YAML `block_sequence_item' rule assumes every item holds a
+  ;; `key: value' pair; plain items (`- foo') make it call `treesit-node-end'
+  ;; on nil and error.  Same fold range, but nil (not foldable) without one.
+  (defun bg/treesit-fold-range-yaml-sequence-item (node offset)
+    "Fold YAML sequence item NODE after its first key or value, with OFFSET."
+    (let* ((field-node (lambda (field)
+                         (treesit-search-subtree
+                          node (lambda (n) (equal field (treesit-node-field-name n))))))
+           (key (funcall field-node "key"))
+           (value (funcall field-node "value"))
+           (anchor (if (and value (not (equal "block_node" (treesit-node-type value))))
+                       value
+                     key)))
+      (when anchor
+        (treesit-fold--cons-add
+         (cons (treesit-node-end anchor) (treesit-node-end node)) offset))))
+  ;; Copy the rule list: treesit-fold shares one quoted list between modes.
+  (let ((rules (copy-alist (alist-get 'yaml-ts-mode treesit-fold-range-alist))))
+    (setf (alist-get 'block_sequence_item rules)
+          #'bg/treesit-fold-range-yaml-sequence-item)
+    (setf (alist-get 'yaml-ts-mode treesit-fold-range-alist) rules))
+
   ;; treesit-fold asks for `treesit-buffer-root-node' without a language,
   ;; which returns the *first* parser.  Modes with embedded parsers (e.g.
   ;; zig-ts-mode's Markdown doc comments) put those first, so fold queries
