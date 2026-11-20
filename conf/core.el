@@ -656,7 +656,72 @@
    consult-bookmark consult-recent-file consult-xref
    consult-source-bookmark consult-source-file-register
    consult-source-recent-file consult-source-project-recent-file
-   :preview-key '(:debounce 0.4 any)))
+   :preview-key '(:debounce 0.4 any))
+
+  ;; Group `consult-buffer' buffers: one group per project (current project
+  ;; first, the rest by recency), then non-project buffers, then special
+  ;; `*...*' buffers.  The groups replace the flat `consult-source-buffer'.
+  (defun bg/consult--buffer-project-root (buffer cache)
+    "Return the project root of BUFFER, memoised by directory in CACHE."
+    (let ((dir (buffer-local-value 'default-directory buffer)))
+      (when (and dir (not (file-remote-p dir)))
+        (let ((root (gethash dir cache 'unset)))
+          (when (eq root 'unset)
+            (setq root (when-let* ((project (project-current nil dir)))
+                         (expand-file-name (project-root project))))
+            (puthash dir root cache))
+          root))))
+
+  (defun bg/consult--buffer-source (name narrow buffers)
+    "Return a `consult-buffer' source called NAME listing BUFFERS.
+NARROW is the narrowing key."
+    `( :name ,name :narrow ,narrow :category buffer :face consult-buffer
+       :history buffer-name-history :state ,#'consult--buffer-state
+       :items ,(mapcar #'consult--buffer-pair buffers)))
+
+  (defun bg/consult-buffer-group-sources ()
+    "Return `consult-buffer' sources that group buffers by project.
+One source per project (current project first, the rest by recency),
+then non-project buffers, then special buffers named `*...*'."
+    (let ((cache (make-hash-table :test #'equal))
+          (current (when-let* ((project (project-current)))
+                     (expand-file-name (project-root project))))
+          projects other special)
+      (dolist (buffer (consult--buffer-query :sort 'visibility))
+        (let ((root (bg/consult--buffer-project-root buffer cache)))
+          (cond ((string-prefix-p "*" (buffer-name buffer)) (push buffer special))
+                (root (if-let* ((group (assoc root projects)))
+                          (push buffer (cdr group))
+                        (push (list root buffer) projects)))
+                (t (push buffer other)))))
+      (setq projects (nreverse projects))
+      (when-let* ((group (assoc current projects)))
+        (setq projects (cons group (delq group projects))))
+      (append
+       (mapcar (pcase-lambda (`(,root . ,buffers))
+                 (bg/consult--buffer-source
+                  (format "Project: %s" (file-name-nondirectory
+                                         (directory-file-name root)))
+                  '(?p . "Project") (nreverse buffers)))
+               projects)
+       (when other
+         (list (bg/consult--buffer-source "Non-project" ?b (nreverse other))))
+       (when special
+         (list (bg/consult--buffer-source "Special" ?s (nreverse special)))))))
+
+  (defun bg/consult-buffer-grouped (fn &optional sources)
+    "Call FN (`consult-buffer') with project-grouped buffer sources.
+Explicit SOURCES are passed through unchanged."
+    (funcall fn (or sources
+                    (mapcan (lambda (source)
+                              (if (eq source 'consult-source-buffer)
+                                  (bg/consult-buffer-group-sources)
+                                (list source)))
+                            consult-buffer-sources))))
+  (advice-add 'consult-buffer :around #'bg/consult-buffer-grouped)
+  ;; The project groups cover the current project's buffers on `p'.
+  (setq consult-buffer-sources
+        (remq 'consult-source-project-buffer-hidden consult-buffer-sources)))
 
 
 (use-package scrollkeeper
