@@ -93,6 +93,20 @@
   ("<escape>" . keyboard-escape-quit))
 
 
+;; Open large files in `fundamental-mode': font-lock, tree-sitter parsing
+;; and mode hooks make them very slow to open and edit.  `set-auto-mode'
+;; consults `magic-mode-alist' before `auto-mode-alist' (after `mode:'
+;; cookies and #! lines); `M-x <mode>' still switches explicitly.
+(defvar bg/large-file-size (* 1024 1024)
+  "Files larger than this many bytes open in `fundamental-mode'.")
+
+(defun bg/large-file-p ()
+  "Return non-nil if the current file buffer exceeds `bg/large-file-size'."
+  (and buffer-file-name (> (buffer-size) bg/large-file-size)))
+
+(add-to-list 'magic-mode-alist '(bg/large-file-p . fundamental-mode))
+
+
 ;; Keep .emacs.d clean
 (use-package no-littering
   :straight t
