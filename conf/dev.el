@@ -558,6 +558,14 @@
     "O" `("Open fold recursive" . ,#'treesit-fold-open-recursively)
     "M-c" `("Close all folds" . ,#'treesit-fold-close-all)
     "M-o" `("Open all folds" . ,#'treesit-fold-open-all))
+  ;; Load on the first tree-sitter buffer; :config then enables folding and
+  ;; indicators in every supported tree-sitter buffer, including that one.
+  (defun bg/treesit-fold--load-on-demand ()
+    "Load treesit-fold once a buffer with a tree-sitter parser appears."
+    (when (treesit-parser-list)
+      (remove-hook 'after-change-major-mode-hook #'bg/treesit-fold--load-on-demand)
+      (require 'treesit-fold)))
+  (add-hook 'after-change-major-mode-hook #'bg/treesit-fold--load-on-demand)
   :config
   ;; treesit-fold only ships rules for `zig-mode', written for the old
   ;; grammar's node names; these match tree-sitter-grammars/tree-sitter-zig.
@@ -575,6 +583,27 @@
           (switch_expression            . bg/treesit-fold-range-zig-braces)
           (anonymous_struct_initializer . bg/treesit-fold-range-zig-braces)
           (comment                      . treesit-fold-range-c-like-comment)))
+
+  ;; treesit-fold has no Dockerfile rules.  Fold multi-line instructions (line
+  ;; continuations, heredocs, JSON arrays) after their first line, and runs
+  ;; of `#' comments.
+  (defun bg/treesit-fold-range-after-first-line (node offset)
+    "Fold NODE from the end of its first line, with OFFSET."
+    (treesit-fold--cons-add
+     (cons (treesit-fold--eol (treesit-node-start node)) (treesit-node-end node))
+     offset))
+  (defun bg/treesit-fold-range-hash-comment (node offset)
+    "Fold the run of `#' line comments at NODE, with OFFSET."
+    (treesit-fold-range-line-comment node offset "#"))
+  (setf (alist-get 'dockerfile-ts-mode treesit-fold-range-alist)
+        (cons '(comment . bg/treesit-fold-range-hash-comment)
+              (mapcar (lambda (type) (cons type #'bg/treesit-fold-range-after-first-line))
+                      '( add_instruction arg_instruction cmd_instruction copy_instruction
+                         cross_build_instruction entrypoint_instruction env_instruction
+                         expose_instruction from_instruction healthcheck_instruction
+                         label_instruction maintainer_instruction onbuild_instruction
+                         run_instruction shell_instruction stopsignal_instruction
+                         user_instruction volume_instruction workdir_instruction))))
 
   ;; treesit-fold's YAML `block_sequence_item' rule assumes every item holds a
   ;; `key: value' pair; plain items (`- foo') make it call `treesit-node-end'
@@ -617,6 +646,21 @@
                 treesit-fold--foldable-node-at-pos
                 treesit-fold-indicators-refresh))
     (advice-add fn :around #'bg/treesit-fold--use-primary-parser))
+
+  ;; Rules are looked up by exact `major-mode', so derived modes such as
+  ;; `mhtml-ts-mode' (from `html-ts-mode') get none.  Give a mode without
+  ;; rules those of its nearest parent that has some.
+  (defun bg/treesit-fold--inherit-rules (&optional mode)
+    "Register the fold rules of MODE's nearest ruled parent for MODE.
+MODE defaults to `major-mode'."
+    (let ((mode (or mode major-mode)))
+      (unless (assq mode treesit-fold-range-alist)
+        (when-let* ((parent (seq-find (lambda (m) (assq m treesit-fold-range-alist))
+                                      (cdr (derived-mode-all-parents mode)))))
+          (push (cons mode (alist-get parent treesit-fold-range-alist))
+                treesit-fold-range-alist)))))
+  (advice-add 'treesit-fold-usable-mode-p :before #'bg/treesit-fold--inherit-rules)
+
   (global-treesit-fold-indicators-mode 1))
 
 
