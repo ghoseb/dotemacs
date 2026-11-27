@@ -412,6 +412,12 @@
   :mode ("\\.astro\\'" . astro-ts-mode))
 
 
+(use-package tla-ts-mode
+  :straight nil
+  :load-path "conf"
+  :mode "\\.tla\\'")
+
+
 (use-package dockerfile-ts-mode
   :straight (:type built-in)
   :hook (dockerfile-ts-mode . bg/dockerfile-ts-mode-embed-bash)
