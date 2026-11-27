@@ -406,6 +406,12 @@
   :mode ("\\.zig\\'" . zig-ts-mode))
 
 
+(use-package astro-ts-mode
+  :blackout "Astro"
+  :straight t
+  :mode ("\\.astro\\'" . astro-ts-mode))
+
+
 (use-package dockerfile-ts-mode
   :straight (:type built-in)
   :hook (dockerfile-ts-mode . bg/dockerfile-ts-mode-embed-bash)
@@ -431,7 +437,7 @@
                              '((comment function)
                                (command declaration-command keyword string)
                                (builtin-variable constant heredoc number
-                                string-interpolation variable)
+                                                 string-interpolation variable)
                                (bracket delimiter misc-punctuation operator))))
       (treesit-font-lock-recompute-features))))
 
@@ -552,8 +558,8 @@
   :demand t                             ; load as soon as gptel does
   :config
   (gptel-make-preset 'coding
-    :description "Read/edit/write files, search, run Bash and Elisp"
-    :tools '("Read" "Edit" "Write" "Bash" "Eval" "Grep" "Glob")))
+                     :description "Read/edit/write files, search, run Bash and Elisp"
+                     :tools '("Read" "Edit" "Write" "Bash" "Eval" "Grep" "Glob")))
 
 
 (use-package flycheck-overlay
