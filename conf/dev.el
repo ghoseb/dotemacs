@@ -406,6 +406,36 @@
   :mode ("\\.zig\\'" . zig-ts-mode))
 
 
+(use-package dockerfile-ts-mode
+  :straight (:type built-in)
+  :hook (dockerfile-ts-mode . bg/dockerfile-ts-mode-embed-bash)
+  :init
+  ;; dockerfile-ts-mode leaves the shell code in RUN, CMD, ENTRYPOINT etc. as
+  ;; plain text.  Parse each shell command with the bash grammar and add
+  ;; bash-ts-mode's font-lock rules (`sh-mode--treesit-settings').
+  (defun bg/dockerfile-ts-mode-embed-bash ()
+    "Highlight the shell commands in a Dockerfile with the bash grammar."
+    (when (treesit-ready-p 'bash t)
+      (require 'sh-script)
+      (setq-local treesit-range-settings
+                  (append treesit-range-settings
+                          (treesit-range-rules
+                           :embed 'bash :host 'dockerfile :local t
+                           '((shell_command) @cap))))
+      (setq-local treesit-font-lock-settings
+                  (append treesit-font-lock-settings sh-mode--treesit-settings))
+      ;; Merge level by level with bash-ts-mode's feature list.
+      (setq-local treesit-font-lock-feature-list
+                  (cl-mapcar (lambda (docker bash) (seq-uniq (append docker bash)))
+                             treesit-font-lock-feature-list
+                             '((comment function)
+                               (command declaration-command keyword string)
+                               (builtin-variable constant heredoc number
+                                string-interpolation variable)
+                               (bracket delimiter misc-punctuation operator))))
+      (treesit-font-lock-recompute-features))))
+
+
 (use-package deadgrep
   :straight (deadgrep :type git
                       :host github

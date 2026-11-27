@@ -836,6 +836,9 @@ the default, and savehist persists it (it held ~/.emacs.d/tree-sitter)."
   (treesit-auto-install 'prompt)
   :config
   (treesit-auto-add-to-auto-mode-alist 'all)
+  ;; Neither Emacs nor treesit-auto map the ES module / CommonJS variants.
+  (add-to-list 'auto-mode-alist '("\\.[cm]js\\'" . js-ts-mode))
+  (add-to-list 'auto-mode-alist '("\\.[cm]ts\\'" . typescript-ts-mode))
   (global-treesit-auto-mode)
   ;; treesit-auto--build-major-mode-remap-alist probes every installed grammar
   ;; via treesit-language-available-p on every find-file. The result is static
