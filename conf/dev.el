@@ -594,13 +594,16 @@
     "O" `("Open fold recursive" . ,#'treesit-fold-open-recursively)
     "M-c" `("Close all folds" . ,#'treesit-fold-close-all)
     "M-o" `("Open all folds" . ,#'treesit-fold-open-all))
-  ;; Load on the first tree-sitter buffer; :config then enables folding and
-  ;; indicators in every supported tree-sitter buffer, including that one.
+  ;; Load on the first tree-sitter buffer, then enable folding and indicators
+  ;; in every supported tree-sitter buffer, including that one.  Enabling
+  ;; after `require' returns, rather than in :config, lets packages that
+  ;; register fold rules on load (`tla-ts-mode') add them first.
   (defun bg/treesit-fold--load-on-demand ()
     "Load treesit-fold once a buffer with a tree-sitter parser appears."
     (when (treesit-parser-list)
       (remove-hook 'after-change-major-mode-hook #'bg/treesit-fold--load-on-demand)
-      (require 'treesit-fold)))
+      (require 'treesit-fold)
+      (global-treesit-fold-indicators-mode 1)))
   (add-hook 'after-change-major-mode-hook #'bg/treesit-fold--load-on-demand)
   :config
   ;; treesit-fold only ships rules for `zig-mode', written for the old
@@ -695,9 +698,7 @@ MODE defaults to `major-mode'."
                                       (cdr (derived-mode-all-parents mode)))))
           (push (cons mode (alist-get parent treesit-fold-range-alist))
                 treesit-fold-range-alist)))))
-  (advice-add 'treesit-fold-usable-mode-p :before #'bg/treesit-fold--inherit-rules)
-
-  (global-treesit-fold-indicators-mode 1))
+  (advice-add 'treesit-fold-usable-mode-p :before #'bg/treesit-fold--inherit-rules))
 
 
 (use-package emmet-mode
