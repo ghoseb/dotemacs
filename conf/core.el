@@ -644,31 +644,28 @@ NARROW is the narrowing key."
 
   (defun bg/consult-buffer-group-sources ()
     "Return `consult-buffer' sources that group buffers by project.
-One source per project (current project first, the rest by recency),
-then non-project buffers, then special buffers named `*...*'."
+One source per project and one for non-project buffers, ordered by
+their most recent buffer, then special buffers named `*...*'."
     (let ((cache (make-hash-table :test #'equal))
-          (current (when-let* ((project (project-current)))
-                     (expand-file-name (project-root project))))
-          projects other special)
+          groups special)
+      ;; Buffers come most recent first, so groups are created in order
+      ;; of their most recent buffer.
       (dolist (buffer (consult--buffer-query :sort 'visibility))
-        (let ((root (bg/consult--buffer-project-root buffer cache)))
-          (cond ((string-prefix-p "*" (buffer-name buffer)) (push buffer special))
-                (root (if-let* ((group (assoc root projects)))
-                          (push buffer (cdr group))
-                        (push (list root buffer) projects)))
-                (t (push buffer other)))))
-      (setq projects (nreverse projects))
-      (when-let* ((group (assoc current projects)))
-        (setq projects (cons group (delq group projects))))
+        (if (string-prefix-p "*" (buffer-name buffer))
+            (push buffer special)
+          (let ((key (or (bg/consult--buffer-project-root buffer cache) :other)))
+            (if-let* ((group (assoc key groups)))
+                (push buffer (cdr group))
+              (push (list key buffer) groups)))))
       (append
-       (mapcar (pcase-lambda (`(,root . ,buffers))
-                 (bg/consult--buffer-source
-                  (format "Project: %s" (file-name-nondirectory
-                                         (directory-file-name root)))
-                  '(?p . "Project") (nreverse buffers)))
-               projects)
-       (when other
-         (list (bg/consult--buffer-source "Non-project" ?b (nreverse other))))
+       (mapcar (pcase-lambda (`(,key . ,buffers))
+                 (if (eq key :other)
+                     (bg/consult--buffer-source "Non-project" ?b (nreverse buffers))
+                   (bg/consult--buffer-source
+                    (format "Project: %s" (file-name-nondirectory
+                                           (directory-file-name key)))
+                    '(?p . "Project") (nreverse buffers))))
+               (nreverse groups))
        (when special
          (list (bg/consult--buffer-source "Special" ?s (nreverse special)))))))
 
