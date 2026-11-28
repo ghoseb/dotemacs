@@ -204,7 +204,8 @@ Runs after fontaine preset changes and theme loads so overrides survive both."
                             "##" "###" "####" "---"
                             "#!"
                             ".." "..."
-                            "__" "::"))
+                            "__" "::"
+                            "/\\" "\\/"))
   ;; Enables ligature checks globally in all buffers. You can also do it
   ;; per mode with `ligature-mode'.
   (global-ligature-mode t))
