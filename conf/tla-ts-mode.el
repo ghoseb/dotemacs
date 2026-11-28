@@ -364,7 +364,7 @@ Then there is no NODE at the start of the line, and PARENT is the token."
 (defun tla-ts-mode--operator-rule (node parent bol)
   "Indent rule for an infix operator NODE that starts a line.
 A line indented as far as the start of the left operand, the start of
-PARENT, or further keeps its indentation.  Otherwise the operand after NODE
+PARENT, or further keeps its offset from it.  Otherwise the operand after NODE
 lines up with the one before it, but the line does not go left of the
 expression of the /\\ or \\/ item around PARENT (it would leave the item),
 nor left of column 0."
@@ -375,7 +375,8 @@ nor left of column 0."
                   parent (lambda (n) (member (treesit-node-type n) '("conj_item" "disj_item")))))
            (floor (if item (tla-ts-mode--column (tla-ts-mode--item-expression nil item)) 0)))
       (cond
-       ((>= (tla-ts-mode--column bol) (tla-ts-mode--column lhs)) (cons bol 0))
+       ((>= (tla-ts-mode--column bol) (tla-ts-mode--column lhs))
+        (cons lhs (- (tla-ts-mode--column bol) (tla-ts-mode--column lhs))))
        ((and rhs (= (line-number-at-pos (treesit-node-start rhs))
                     (line-number-at-pos (treesit-node-start node))))
         (cons lhs (max (- floor (tla-ts-mode--column lhs))
@@ -386,28 +387,27 @@ nor left of column 0."
 (defun tla-ts-mode--align-rule (matcher anchor)
   "Return an indent rule that lines a line up with ANCHOR or right of it.
 Where MATCHER matches, a line left of ANCHOR moves to it, and the
-others keep their indentation."
+others keep their offset from it, so they move with it."
   (lambda (node parent bol)
     (when (funcall matcher node parent bol)
       (let ((anchor (funcall anchor node parent bol)))
-        (if (>= (tla-ts-mode--column bol) (tla-ts-mode--column anchor))
-            (cons bol 0)
-          (cons anchor 0))))))
+        (cons anchor (max 0 (- (tla-ts-mode--column bol) (tla-ts-mode--column anchor))))))))
 
 (defun tla-ts-mode--block-rule (matcher anchor &optional offset)
   "Return an indent rule for the first line of a block.
 Where MATCHER matches, indent OFFSET columns (default
 `tla-ts-mode-indent-offset') from ANCHOR.  But a line that is already
-indented past the line of PARENT keeps its indentation, and so sets the
-indentation of the lines in the block that line up with it: how far a
+indented past the line of PARENT keeps its offset from that line, and so
+sets the indentation of the lines in the block that line up with it: how far a
 block is indented is a matter of style, and the lines of a /\\ or \\/
 list must keep their columns relative to each other."
   (lambda (node parent bol)
     (when (funcall matcher node parent bol)
-      (if (and node (> (tla-ts-mode--column bol)
-                       (tla-ts-mode--column (tla-ts-mode--parent-bol node parent))))
-          (cons bol 0)
-        (cons (funcall anchor node parent bol) (or offset tla-ts-mode-indent-offset))))))
+      (let* ((line (tla-ts-mode--parent-bol node parent))
+             (past (- (tla-ts-mode--column bol) (tla-ts-mode--column line))))
+        (if (and node (> past 0))
+            (cons line past)
+          (cons (funcall anchor node parent bol) (or offset tla-ts-mode-indent-offset)))))))
 
 (defun tla-ts-mode--pcal-parent-p (_node parent &rest _)
   "Return non-nil if PARENT is a PlusCal construct."
