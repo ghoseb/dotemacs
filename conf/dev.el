@@ -429,7 +429,13 @@
     (and buffer-file-name
          (string-suffix-p ".cfg" buffer-file-name)
          (file-exists-p (concat (file-name-sans-extension buffer-file-name) ".tla"))))
-  (add-to-list 'magic-mode-alist '(bg/tla-cfg-file-p . tla-cfg-mode)))
+  (add-to-list 'magic-mode-alist '(bg/tla-cfg-file-p . tla-cfg-mode))
+  ;; Show the TLA+ tool output and TLC trace buffers as popper popups.
+  (with-eval-after-load 'popper
+    (dolist (mode '(tla-tools-output-mode tla-tools-trace-mode))
+      (add-to-list 'popper-reference-buffers mode t))
+    (when (bound-and-true-p popper-mode)
+      (popper--set-reference-vars))))
 
 
 (use-package dockerfile-ts-mode
