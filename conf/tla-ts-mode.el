@@ -205,33 +205,527 @@
    '((identifier_ref) @font-lock-variable-use-face))
   "Tree-sitter font-lock settings for `tla-ts-mode'.")
 
-(defun tla-ts-mode--blank-line-p (_node _parent bol &rest _)
-  "Return non-nil if the line at BOL is blank."
-  (save-excursion (goto-char bol) (eolp)))
+;;;; Indentation
+;;
+;; Every rule works from the syntax tree.  A line lines up with the first
+;; element of the list it belongs to (bullets, proof steps, arguments,
+;; PlusCal statements), a closing keyword or bracket with its construct,
+;; and anything else is indented from the node it continues, its parent.
+;; Code being typed does not parse yet: tree-sitter then puts the tokens
+;; of the unfinished construct under an ERROR node, and
+;; `tla-ts-mode--error-indent' finds the construct still open among them.
 
-(defun tla-ts-mode--after-def-eq-p (node parent bol &rest _)
-  "Return non-nil if the line at BOL is blank and follows a line ending in ==."
-  (and (tla-ts-mode--blank-line-p node parent bol)
-       (save-excursion
-         (goto-char bol)
-         (skip-chars-backward " \t\n")
-         (looking-back (rx (or "==" "\u225c")) (- (point) 2)))))
+(defun tla-ts-mode--type-in (&rest types)
+  "Return an indent matcher for nodes of one of TYPES, compared exactly.
+\(`node-is' matches a regexp, ignoring case, so \"IN\" matches
+\"operator_definition\".)"
+  (lambda (node &rest _)
+    (and node (member (treesit-node-type node) types) t)))
+
+(defun tla-ts-mode--parent-in (&rest types)
+  "Return an indent matcher for nodes whose parent is of one of TYPES."
+  (lambda (_node parent &rest _)
+    (and parent (member (treesit-node-type parent) types) t)))
+
+(defun tla-ts-mode--field-is (field)
+  "Return an indent matcher for nodes that fill FIELD of their parent."
+  (lambda (node &rest _)
+    (and node (equal (treesit-node-field-name node) field))))
+
+(defun tla-ts-mode--column (pos)
+  "Return the column of POS."
+  (save-excursion (goto-char pos) (current-column)))
+
+(defun tla-ts-mode--indentation-at (pos)
+  "Return the indentation of the line of POS."
+  (save-excursion (goto-char pos) (current-indentation)))
+
+(defun tla-ts-mode--bol (pos)
+  "Return the first non-blank position on the line of POS."
+  (save-excursion (goto-char pos) (back-to-indentation) (point)))
+
+(defvar tla-ts-mode--pcal-statement-types
+  '("pcal_algorithm_body" "pcal_assert" "pcal_assign" "pcal_await"
+    "pcal_either" "pcal_goto" "pcal_if" "pcal_macro_call" "pcal_print"
+    "pcal_proc_call" "pcal_return" "pcal_skip" "pcal_while" "pcal_with")
+  "Node types of PlusCal statements.")
+
+(defun tla-ts-mode--kind (node)
+  "Return what NODE is an element of in its parent's list.
+That is its field, an element of a tuple or set, a PlusCal statement, or
+else its type.  A comment is never an element."
+  (let ((type (treesit-node-type node)))
+    (cond ((member type '("comment" "block_comment")) type)
+          ((treesit-node-field-name node))
+          ((and (member (treesit-node-type (treesit-node-parent node))
+                        '("tuple_literal" "finite_set_literal"))
+                (not (member type '("langle_bracket" "rangle_bracket"))))
+           'element)
+          ((member type tla-ts-mode--pcal-statement-types) 'statement)
+          (t type))))
+
+(defun tla-ts-mode--first-of-kind (node parent)
+  "Return the first named child of PARENT before NODE of NODE's kind.
+See `tla-ts-mode--kind'.  Return nil if there is none."
+  (let ((kind (tla-ts-mode--kind node)))
+    (seq-find (lambda (sibling)
+                (and (< (treesit-node-start sibling) (treesit-node-start node))
+                     (equal (tla-ts-mode--kind sibling) kind)))
+              (treesit-node-children parent t))))
+
+(defun tla-ts-mode--later-element-p (node parent &rest _)
+  "Return non-nil if NODE follows an element of its kind in PARENT."
+  (and node (tla-ts-mode--first-of-kind node parent)))
+
+(defun tla-ts-mode--first-element (node parent &rest _)
+  "Indent anchor: the first element of NODE's kind in PARENT."
+  (treesit-node-start (tla-ts-mode--first-of-kind node parent)))
+
+(defun tla-ts-mode--item-bullet-p (node parent bol)
+  "Return non-nil if NODE is a misaligned /\\ or \\/ list item.
+A list item that is not lined up with the others parses as an infix
+operator NODE in the item before it.  It is an item, not an operator in
+the item's expression, if it starts left of that expression (at BOL)."
+  (and node
+       (equal (treesit-node-field-name node) "symbol")
+       (when-let* ((item (pcase (treesit-node-type node)
+                           ("land" (tla-ts-mode--ancestor parent "conj_item"))
+                           ("lor" (tla-ts-mode--ancestor parent "disj_item")))))
+         (< (tla-ts-mode--column bol)
+            (tla-ts-mode--column (tla-ts-mode--item-expression nil item))))))
+
+(defun tla-ts-mode--enclosing-item (node &rest _)
+  "Indent anchor: the /\\ or \\/ list item around operator NODE.
+That is the nearest /\\ item for /\\, and \\/ item for \\/."
+  (let ((item (if (equal (treesit-node-type node) "land") "conj_item" "disj_item")))
+    (treesit-node-start
+     (treesit-parent-until node (lambda (n) (equal (treesit-node-type n) item))))))
+
+(defun tla-ts-mode--item-expression (_node parent &rest _)
+  "Indent anchor: the expression after the bullet of list item PARENT."
+  (treesit-node-start (or (treesit-node-child parent 1) parent)))
+
+(defvar tla-ts-mode--bracket-pairs
+  '((")" . "(") ("]" . "[") ("]_" . "[") ("}" . "{")
+    ("rangle_bracket" . "langle_bracket")
+    ("rangle_bracket_sub" . "langle_bracket"))
+  "Closing brackets, and the opening bracket each one closes.")
+
+(defvar tla-ts-mode--closing-tokens '(")" "]" "]_" "}" ">>" ">>_")
+  "Tokens that close a bracket.")
+
+(defun tla-ts-mode--opening-bracket (node parent &rest _)
+  "Indent anchor: the bracket that closing bracket NODE closes.
+It is the last such opening bracket before NODE among the children of
+PARENT; PARENT if there is none."
+  (let ((open (cdr (assoc (treesit-node-type node) tla-ts-mode--bracket-pairs))))
+    (treesit-node-start
+     (or (car (last (seq-filter
+                     (lambda (sibling)
+                       (and (equal (treesit-node-type sibling) open)
+                            (< (treesit-node-start sibling) (treesit-node-start node))))
+                     (treesit-node-children parent))))
+         parent))))
+
+(defun tla-ts-mode--theorem-proof-p (node parent &rest _)
+  "Return non-nil if NODE is the proof of a theorem, not of a proof step."
+  (and node
+       (equal (treesit-node-field-name node) "proof")
+       (member (treesit-node-type parent) '("theorem" "assumption"))))
+
+(defun tla-ts-mode--step-proof-p (node parent &rest _)
+  "Return non-nil if NODE is the proof of a proof step."
+  (and node
+       (member (treesit-node-type node) '("terminal_proof" "non_terminal_proof"))
+       (string-suffix-p "_step" (treesit-node-type parent))))
+
+(defun tla-ts-mode--node-p (node &rest _)
+  "Return non-nil if NODE is non-nil: the line is not blank."
+  node)
+
+(defun tla-ts-mode--inside-token-p (node parent &rest _)
+  "Return non-nil if the line starts inside a token, such as a comment.
+Then there is no NODE at the start of the line, and PARENT is the token."
+  (and (null node) parent (zerop (treesit-node-child-count parent))))
+
+(defun tla-ts-mode--and (&rest matchers)
+  "Return an indent matcher for nodes that all of MATCHERS match."
+  (lambda (&rest args)
+    (seq-every-p (lambda (matcher) (apply matcher args)) matchers)))
+
+(defun tla-ts-mode--parent-start (_node parent &rest _)
+  "Indent anchor: the start of PARENT."
+  (treesit-node-start parent))
+
+(defun tla-ts-mode--parent-bol (_node parent &rest _)
+  "Indent anchor: the start of the line where PARENT starts."
+  (tla-ts-mode--bol (treesit-node-start parent)))
+
+(defun tla-ts-mode--operator-rule (node parent bol)
+  "Indent rule for an infix operator NODE that starts a line.
+A line indented as far as the start of the left operand, the start of
+PARENT, or further keeps its indentation.  Otherwise the operand after NODE
+lines up with the one before it, but the line does not go left of the
+expression of the /\\ or \\/ item around PARENT (it would leave the item),
+nor left of column 0."
+  (when (equal (treesit-node-field-name node) "symbol")
+    (let* ((lhs (treesit-node-start parent))
+           (rhs (treesit-node-next-sibling node t))
+           (item (treesit-parent-until
+                  parent (lambda (n) (member (treesit-node-type n) '("conj_item" "disj_item")))))
+           (floor (if item (tla-ts-mode--column (tla-ts-mode--item-expression nil item)) 0)))
+      (cond
+       ((>= (tla-ts-mode--column bol) (tla-ts-mode--column lhs)) (cons bol 0))
+       ((and rhs (= (line-number-at-pos (treesit-node-start rhs))
+                    (line-number-at-pos (treesit-node-start node))))
+        (cons lhs (max (- floor (tla-ts-mode--column lhs))
+                       (- (tla-ts-mode--column (treesit-node-start node))
+                          (tla-ts-mode--column (treesit-node-start rhs))))))
+       (t (cons lhs 0))))))
+
+(defun tla-ts-mode--align-rule (matcher anchor)
+  "Return an indent rule that lines a line up with ANCHOR or right of it.
+Where MATCHER matches, a line left of ANCHOR moves to it, and the
+others keep their indentation."
+  (lambda (node parent bol)
+    (when (funcall matcher node parent bol)
+      (let ((anchor (funcall anchor node parent bol)))
+        (if (>= (tla-ts-mode--column bol) (tla-ts-mode--column anchor))
+            (cons bol 0)
+          (cons anchor 0))))))
+
+(defun tla-ts-mode--block-rule (matcher anchor &optional offset)
+  "Return an indent rule for the first line of a block.
+Where MATCHER matches, indent OFFSET columns (default
+`tla-ts-mode-indent-offset') from ANCHOR.  But a line that is already
+indented past the line of PARENT keeps its indentation, and so sets the
+indentation of the lines in the block that line up with it: how far a
+block is indented is a matter of style, and the lines of a /\\ or \\/
+list must keep their columns relative to each other."
+  (lambda (node parent bol)
+    (when (funcall matcher node parent bol)
+      (if (and node (> (tla-ts-mode--column bol)
+                       (tla-ts-mode--column (tla-ts-mode--parent-bol node parent))))
+          (cons bol 0)
+        (cons (funcall anchor node parent bol) (or offset tla-ts-mode-indent-offset))))))
+
+(defun tla-ts-mode--pcal-parent-p (_node parent &rest _)
+  "Return non-nil if PARENT is a PlusCal construct."
+  (and parent (string-prefix-p "pcal_" (treesit-node-type parent))))
+
+(defvar tla-ts-mode--pcal-compound-types
+  '("pcal_if" "pcal_while" "pcal_either" "pcal_with")
+  "PlusCal statements that contain blocks.")
+
+(defun tla-ts-mode--pcal-block-owner (_node parent &rest _)
+  "Indent anchor for a line in PlusCal block PARENT.
+In a block of a compound statement (if, while, either, with), that is
+the statement; elsewhere (an algorithm, process, procedure or macro
+body), the start of the line where the block starts."
+  (let ((owner (treesit-node-parent parent)))
+    (if (member (treesit-node-type owner) tla-ts-mode--pcal-compound-types)
+        (treesit-node-start owner)
+      (tla-ts-mode--bol (treesit-node-start parent)))))
+
+;;;;; Code that does not parse yet
+
+(defun tla-ts-mode--quantifier-token-p (node)
+  "Return non-nil if NODE is the keyword of a quantifier or CHOOSE."
+  (member (treesit-node-type node)
+          '("forall" "exists" "temporal_forall" "temporal_exists" "CHOOSE")))
+
+(defun tla-ts-mode--open-construct (tokens)
+  "Return the opening token of the construct left open after TOKENS.
+TOKENS are the children of an ERROR node before the line being indented,
+last first: tokens of unfinished constructs and complete nodes.  The
+construct is an IF without ELSE, a LET without IN, a CASE, a bracket, a
+/\\ or \\/ item, or else the body of the top-level definition.  Return
+nil if there is none."
+  (let (closed open)
+    (while (and tokens (not open))
+      (let* ((token (pop tokens))
+             (type (treesit-node-type token)))
+        (cond
+         ((assoc type tla-ts-mode--bracket-pairs)
+          (push (cdr (assoc type tla-ts-mode--bracket-pairs)) closed))
+         ((equal type "ELSE") (push "IF" closed))
+         ((equal type "IN") (push "LET" closed))
+         ((member type '("(" "[" "{" "langle_bracket" "IF" "LET"))
+          (if (equal type (car closed)) (pop closed) (setq open token)))
+         (closed)
+         ((member type '("CASE" "bullet_conj" "bullet_disj"))
+          (setq open token))
+         ;; A top-level definition; definitions in a LET are indented.
+         ((and (equal type "def_eq")
+               (zerop (tla-ts-mode--indentation-at (treesit-node-start token))))
+          (setq open token))
+         ((member type '("header_line" "single_line" "double_line"))
+          (setq tokens nil)))))
+    open))
+
+(defun tla-ts-mode--open-construct-indent (open after first)
+  "Return (ANCHOR . OFFSET) for a line inside the construct opened by OPEN.
+AFTER is the token or node after OPEN, if it comes before the line.
+FIRST is the type of the line's first token, nil if the line is blank."
+  (let ((start (treesit-node-start open)))
+    (pcase (treesit-node-type open)
+      ("IF" (cons start (if (member first '(nil "THEN" "ELSE"))
+                            0
+                          tla-ts-mode-indent-offset)))
+      ("LET" (cond ((equal first "IN") (cons start 0))
+                   (after (cons (treesit-node-start after) 0))
+                   (t (cons start 4))))
+      ("CASE" (cons start 2))
+      ((or "bullet_conj" "bullet_disj")
+       (cons start (if (member first '("bullet_conj" "bullet_disj" "land" "lor"
+                                       "/\\" "\\/" "\u2227" "\u2228"))
+                       0 3)))
+      ("def_eq" (cons (tla-ts-mode--bol start) tla-ts-mode-indent-offset))
+      (_ (cond ((member first tla-ts-mode--closing-tokens) (cons start 0))
+               ((and after
+                     (= (line-number-at-pos start)
+                        (line-number-at-pos (treesit-node-start after))))
+                (cons (treesit-node-start after) 0))
+               (t (cons start tla-ts-mode-indent-offset)))))))
+
+(defun tla-ts-mode--continued-indent (before)
+  "Return (ANCHOR . OFFSET) if the last of BEFORE wants a continuation.
+BEFORE are the children of an ERROR node before the line being indented.
+After THEN, ELSE, `==', a quantifier's colon or a CASE arrow, the line is
+the expression that follows, indented from its construct; after IN, it
+is the body of the LET and lines up with it."
+  (let* ((tokens (reverse before))
+         (last (car tokens)))
+    (pcase (and last (treesit-node-type last))
+      ("def_eq" (cons (tla-ts-mode--bol (treesit-node-start last))
+                      tla-ts-mode-indent-offset))
+      ((or "THEN" "ELSE")
+       (when-let* ((if (tla-ts-mode--open-construct (cdr tokens)))
+                   ((equal (treesit-node-type if) "IF")))
+         (cons (treesit-node-start if) tla-ts-mode-indent-offset)))
+      ("IN"
+       (when-let* ((let (tla-ts-mode--open-construct (cdr tokens)))
+                   ((equal (treesit-node-type let) "LET")))
+         (cons (treesit-node-start let) 0)))
+      (":"
+       (when-let* ((quantifier (seq-find #'tla-ts-mode--quantifier-token-p (cdr tokens))))
+         (cons (treesit-node-start quantifier) tla-ts-mode-indent-offset)))
+      ("case_arrow"
+       (when-let* ((box (seq-find (lambda (token)
+                                    (member (treesit-node-type token) '("CASE" "case_box")))
+                                  tokens))
+                   (arm (cadr (memq box before))))
+         (cons (treesit-node-start arm) tla-ts-mode-indent-offset))))))
+
+(defun tla-ts-mode--starts-definition-p (node)
+  "Return non-nil if NODE starts a definition or a module-level unit.
+That is `Name ==' or `Name(...) ==', or a keyword such as VARIABLES."
+  (or (member (treesit-node-type node)
+              '("operator_definition" "function_definition" "module_definition"
+                "constant_declaration" "variable_declaration" "theorem"
+                "assumption" "extends" "instance" "local_definition"
+                "recursive_declaration" "VARIABLE" "VARIABLES" "CONSTANT"
+                "CONSTANTS" "THEOREM" "LEMMA" "COROLLARY" "PROPOSITION"
+                "ASSUME" "ASSUMPTION" "AXIOM" "EXTENDS" "INSTANCE" "LOCAL"
+                "RECURSIVE" "double_line" "single_line"))
+      (and (equal (treesit-node-type node) "identifier")
+           (let ((next (treesit-node-next-sibling node)))
+             (while (and next (member (treesit-node-type next) '("(" ")" "," "identifier" "_")))
+               (setq next (treesit-node-next-sibling next)))
+             (and next (equal (treesit-node-type next) "def_eq"))))))
+
+(defun tla-ts-mode--error-indent (node parent bol)
+  "Indentation rule for a line in code that does not parse yet.
+Return (ANCHOR . OFFSET), or nil if the line is not in an ERROR node or
+nothing before it is left open.  NODE, PARENT and BOL are as for
+`treesit-simple-indent-rules'."
+  (let* ((blank (save-excursion (goto-char bol) (eolp)))
+         (error (if node
+                    (and (equal (treesit-node-type parent) "ERROR") parent)
+                  (when-let* ((prev (save-excursion
+                                      (goto-char bol)
+                                      (skip-chars-backward " \t\n")
+                                      (and (not (bobp))
+                                           (treesit-node-at (1- (point)) 'tlaplus)))))
+                    (treesit-parent-until
+                     prev (lambda (n) (equal (treesit-node-type n) "ERROR")) t)))))
+    (when error
+      (let* ((first (and (not blank)
+                         (treesit-node-type (treesit-node-at bol 'tlaplus))))
+             (before (seq-filter (lambda (token) (< (treesit-node-start token) bol))
+                                 (treesit-node-children error)))
+             (open (tla-ts-mode--open-construct (reverse before))))
+        (cond
+         ((and node (tla-ts-mode--starts-definition-p node))
+          (if (and open (equal (treesit-node-type open) "LET"))
+              (tla-ts-mode--open-construct-indent open (cadr (memq open before)) first)
+            (cons (point-min) 0)))
+         ((tla-ts-mode--continued-indent before))
+         (open (tla-ts-mode--open-construct-indent open (cadr (memq open before)) first)))))))
+
+;;;;; Rules
+
+(defvar tla-ts-mode--indent-undecided nil
+  "Set by `tla-ts-mode--undecided' when no rule decides a line's indentation.")
+
+(defun tla-ts-mode--undecided (_node _parent bol &rest _)
+  "Indentation anchor that keeps the line at BOL as it is.
+It sets `tla-ts-mode--indent-undecided', so that
+`tla-ts-mode-indent-for-tab' can offer alignment stops instead."
+  (setq tla-ts-mode--indent-undecided t)
+  bol)
 
 (defvar tla-ts-mode--indent-rules
   `((tlaplus
-     ;; TLA+ layout is free-form and often aligned by hand, so only lines with
-     ;; an unambiguous position are reindented; the rest keep their indentation.
-     (tla-ts-mode--after-def-eq-p prev-line tla-ts-mode-indent-offset)
-     (tla-ts-mode--blank-line-p prev-line 0)
-     ((node-is ,(rx bos (or "comment" "block_comment") eos)) no-indent 0)
-     ((parent-is ,(rx bos (or "source_file" "module") eos)) column-0 0)
-     ;; Bulleted /\ and \/ lists: align the bullets, and continuation lines
-     ;; with the expression after the bullet.
-     ((node-is ,(rx bos (or "conj_item" "disj_item") eos)) first-sibling 0)
-     ((parent-is ,(rx bos (or "conj_item" "disj_item") eos)) first-sibling 3)
-     ((node-is "case_box") parent 2)
-     (catch-all no-indent 0)))
+     tla-ts-mode--error-indent
+     ;; Comments, text outside the module and PlusCal labels keep their
+     ;; indentation, and so does code in an ERROR node with nothing open
+     ;; before it.
+     (,(tla-ts-mode--type-in "comment" "block_comment" "block_comment_text"
+                             "*)" "extramodular_text")
+      tla-ts-mode--undecided 0)
+     (,(tla-ts-mode--parent-in "comment" "block_comment" "block_comment_text"
+                               "extramodular_text" "--algorithm" "ERROR")
+      tla-ts-mode--undecided 0)
+     ((and ,(tla-ts-mode--field-is "label") tla-ts-mode--pcal-parent-p)
+      tla-ts-mode--undecided 0)
+     (tla-ts-mode--inside-token-p tla-ts-mode--undecided 0)
+     ;; Top-level units line up with the module header, which stays.
+     (,(tla-ts-mode--parent-in "module") parent 0)
+     (,(tla-ts-mode--parent-in "source_file") tla-ts-mode--undecided 0)
+     ;; Closing brackets and keywords line up with their construct.
+     ((and ,(tla-ts-mode--type-in "}") ,(tla-ts-mode--parent-in "pcal_algorithm_body"))
+      tla-ts-mode--pcal-block-owner 0)
+     ((and ,(tla-ts-mode--type-in "}" "end") tla-ts-mode--pcal-parent-p) parent-bol 0)
+     (,(tla-ts-mode--type-in "pcal_end_if" "pcal_end_while" "pcal_end_either"
+                             "pcal_end_with")
+      parent 0)
+     ((and ,(tla-ts-mode--type-in "pcal_algorithm_body")
+           ,(tla-ts-mode--parent-in "pcal_algorithm" "pcal_process"
+                                    "pcal_procedure" "pcal_macro"))
+      parent-bol 0)
+     (,(tla-ts-mode--type-in "pcal_algorithm_body") parent 0)
+     (,(apply #'tla-ts-mode--type-in (mapcar #'car tla-ts-mode--bracket-pairs))
+      tla-ts-mode--opening-bracket 0)
+     ;; THEN and ELSE line up with IF, or stay further right (under THEN).
+     ,(tla-ts-mode--align-rule
+       (tla-ts-mode--and (tla-ts-mode--type-in "THEN" "ELSE")
+                         (tla-ts-mode--parent-in "if_then_else"))
+       #'tla-ts-mode--parent-start)
+     ((and ,(tla-ts-mode--type-in "IN") ,(tla-ts-mode--parent-in "let_in")) parent 0)
+     ((and ,(tla-ts-mode--field-is "expression") ,(tla-ts-mode--parent-in "let_in"))
+      parent 0)
+     ((and ,(tla-ts-mode--type-in "case_box") ,(tla-ts-mode--parent-in "case")) parent 2)
+     ((and ,(tla-ts-mode--type-in "PROVE") ,(tla-ts-mode--parent-in "assume_prove"))
+      parent 0)
+     ((and ,(tla-ts-mode--type-in "else" "elsif" "or")
+           ,(tla-ts-mode--parent-in "pcal_if" "pcal_either"))
+      parent 0)
+     ;; Lists: bullets, proof steps, LET definitions, arguments and PlusCal
+     ;; statements line up with the list's first element.  A misaligned /\
+     ;; or \/ that parses as an operator joins its list.
+     (tla-ts-mode--item-bullet-p tla-ts-mode--enclosing-item 0)
+     (,(tla-ts-mode--parent-in "conj_list" "disj_list" "non_terminal_proof")
+      first-sibling 0)
+     (tla-ts-mode--later-element-p tla-ts-mode--first-element 0)
+     (,(tla-ts-mode--parent-in "conj_item" "disj_item") tla-ts-mode--item-expression 0)
+     ;; An operator that starts a line lines up the operand after it with
+     ;; the one before it.
+     tla-ts-mode--operator-rule
+     ;; Blank lines in constructs whose next line is a keyword.
+     ((and (not tla-ts-mode--node-p) ,(tla-ts-mode--parent-in "if_then_else" "let_in"))
+      parent 0)
+     ((and (not tla-ts-mode--node-p) ,(tla-ts-mode--parent-in "case")) parent 2)
+     ;; Blocks: the first line of a definition body, a proof, a PlusCal
+     ;; block and so on is indented from what it belongs to.  How far is a
+     ;; matter of style, so a line already indented further stays.
+     ,(tla-ts-mode--block-rule
+       (tla-ts-mode--and (tla-ts-mode--field-is "definitions")
+                         (tla-ts-mode--parent-in "let_in"))
+       #'tla-ts-mode--parent-start 4)
+     ,(tla-ts-mode--block-rule (tla-ts-mode--parent-in "pcal_algorithm_body")
+                               #'tla-ts-mode--pcal-block-owner)
+     ,(tla-ts-mode--block-rule (tla-ts-mode--parent-in "pcal_algorithm")
+                               #'tla-ts-mode--parent-bol)
+     ,(tla-ts-mode--block-rule #'tla-ts-mode--theorem-proof-p
+                               #'tla-ts-mode--parent-start 0)
+     ;; An operand on its own line lines up with the one before it.
+     ,(tla-ts-mode--block-rule (tla-ts-mode--field-is "rhs")
+                               #'tla-ts-mode--parent-start 0)
+     ,(tla-ts-mode--block-rule #'tla-ts-mode--step-proof-p #'tla-ts-mode--parent-bol)
+     ;; A definition body on its own line, from the definition's line.
+     ,(tla-ts-mode--block-rule (tla-ts-mode--field-is "definition")
+                               #'tla-ts-mode--parent-bol)
+     ;; Everything else continues its parent.
+     ,(tla-ts-mode--block-rule #'always #'tla-ts-mode--parent-start)))
   "Tree-sitter indentation rules for `tla-ts-mode'.")
+
+(defvar tla-ts-mode--electric-keywords
+  '("THEN" "ELSE" "IN" "[]" "/\\" "\\/" "\u2227" "\u2228" "PROVE" "BY"
+    "else" "elsif" "or")
+  "Keywords whose line is reindented when a space is typed after them.
+Each one starts a line whose indentation depends on it.")
+
+(defun tla-ts-mode--electric-indent (char)
+  "Reindent a line that starts with a keyword or a closing bracket.
+Return `do-indent' if CHAR, just typed, is a space after a keyword of
+`tla-ts-mode--electric-keywords' or is a closing bracket, either of them
+alone on the line so far.  For `electric-indent-functions'."
+  (let ((typed (buffer-substring-no-properties
+                (save-excursion (back-to-indentation) (point))
+                (point))))
+    (and (pcase char
+           (?\s (member (string-trim-right typed) tla-ts-mode--electric-keywords))
+           ((or ?\) ?\] ?}) (equal typed (string char))))
+         'do-indent)))
+
+(defun tla-ts-mode--indent-stops ()
+  "Return the alignment stops for the current line, in ascending order.
+They are column 0, the columns where nodes start on the previous
+non-blank line, and that line's indentation plus
+`tla-ts-mode-indent-offset'."
+  (save-excursion
+    (let ((stops (list 0)))
+      (beginning-of-line)
+      (when (re-search-backward "[^ \t\n]" nil t)
+        (let ((beg (line-beginning-position))
+              (end (line-end-position)))
+          (push (+ (current-indentation) tla-ts-mode-indent-offset) stops)
+          (dolist (capture (treesit-query-capture 'tlaplus "_ @node" beg end))
+            (let ((start (treesit-node-start (cdr capture))))
+              (when (<= beg start end)
+                (push (tla-ts-mode--column start) stops))))))
+      (sort (delete-dups stops) #'<))))
+
+(defun tla-ts-mode-indent-for-tab ()
+  "Indent the current line, or the region if it is active.
+Indent as the rules decide; on lines they leave alone (comments), and
+when the command is repeated, move the line to the next alignment stop
+\(see `tla-ts-mode--indent-stops'), wrapping to column 0."
+  (interactive)
+  (if (use-region-p)
+      (indent-region (region-beginning) (region-end))
+    (let* ((tla-ts-mode--indent-undecided nil)
+           (repeated (eq last-command this-command))
+           (column (current-indentation))
+           ;; Where point goes back to: the indentation if it is in it,
+           ;; else the same place in the text.
+           (in-indentation (<= (current-column) column))
+           (from-end (- (point-max) (point))))
+      (unless repeated (treesit-indent))
+      (when (or repeated tla-ts-mode--indent-undecided)
+        (let ((stops (tla-ts-mode--indent-stops)))
+          (indent-line-to (or (seq-find (lambda (stop) (> stop column)) stops)
+                              (car stops)))
+          (unless in-indentation
+            (goto-char (- (point-max) from-end)))))
+      (when in-indentation
+        (back-to-indentation)))))
+
+(defvar-keymap tla-ts-mode-map
+  :doc "Keymap for `tla-ts-mode'."
+  "TAB" #'tla-ts-mode-indent-for-tab
+  "C-j" #'newline-and-indent)
 
 (defun tla-ts-mode--defun-name (node)
   "Return the name of the definition NODE, or nil if it has none."
@@ -611,6 +1105,7 @@ or comments, except inside PlusCal algorithms, or after a backslash."
 
     (setq-local treesit-simple-indent-rules tla-ts-mode--indent-rules
                 indent-tabs-mode nil)
+    (add-hook 'electric-indent-functions #'tla-ts-mode--electric-indent nil t)
 
     (setq-local treesit-defun-type-regexp
                 (rx bos (or "operator_definition" "function_definition"

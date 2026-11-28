@@ -1064,14 +1064,6 @@ for the specification, ask which one to stop."
                                                          nil t))))))
       (tla-tools--stop-buffer buffer))))
 
-(defun tla-tools--running-p ()
-  "Return non-nil if a tool runs for the current specification."
-  (if (derived-mode-p 'tla-tools-results-mode)
-      (or tla-tools--results-queue
-          (and tla-tools--results-current (tla-tools--live-p tla-tools--results-current)))
-    (when-let* ((file (ignore-errors (tla-tools--spec-file))))
-      (seq-some #'tla-tools--live-p (tla-tools--spec-outputs file)))))
-
 
 ;;;; Checking all configs
 
@@ -1092,6 +1084,14 @@ for the specification, ask which one to stop."
 
 (defvar-local tla-tools--results-current nil
   "The output buffer of the config a results buffer is checking.")
+
+(defun tla-tools--running-p ()
+  "Return non-nil if a tool runs for the current specification."
+  (if (derived-mode-p 'tla-tools-results-mode)
+      (or tla-tools--results-queue
+          (and tla-tools--results-current (tla-tools--live-p tla-tools--results-current)))
+    (when-let* ((file (ignore-errors (tla-tools--spec-file))))
+      (seq-some #'tla-tools--live-p (tla-tools--spec-outputs file)))))
 
 (defvar-local tla-tools--results-timer nil
   "The timer that redraws a results buffer while it checks.")
@@ -1729,6 +1729,10 @@ start of a line, the config keywords."
               :exclusive 'no
               :annotation-function #'tla-ts-mode--completion-annotation
               :company-kind #'tla-ts-mode--completion-kind)))))
+
+(defvar-keymap tla-cfg-mode-map
+  :doc "Keymap for `tla-cfg-mode'."
+  "C-j" #'newline-and-indent)
 
 ;;;###autoload
 (define-derived-mode tla-cfg-mode prog-mode "TLC-Config"
