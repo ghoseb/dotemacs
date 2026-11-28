@@ -422,13 +422,15 @@
   :straight nil
   :load-path "conf"
   :hook (tla-ts-mode . tla-tools-mode)
-  :commands (tla-cfg-mode tla-tools-menu)
+  :commands (tla-cfg-mode tla-tools-menu tla-tools-config-spec)
   :init
   (defun bg/tla-cfg-file-p ()
-    "Return non-nil in a TLC config: a .cfg file next to a .tla file of its name."
+    "Return non-nil in a TLC config: a .cfg file that belongs to a .tla file.
+See `tla-tools-config-spec'; tla-tools loads only next to .tla files."
     (and buffer-file-name
          (string-suffix-p ".cfg" buffer-file-name)
-         (file-exists-p (concat (file-name-sans-extension buffer-file-name) ".tla"))))
+         (directory-files (file-name-directory buffer-file-name) nil "\\.tla\\'" t 1)
+         (tla-tools-config-spec buffer-file-name)))
   (add-to-list 'magic-mode-alist '(bg/tla-cfg-file-p . tla-cfg-mode))
   ;; Show the TLA+ tool output and TLC trace buffers as popper popups.
   (with-eval-after-load 'popper

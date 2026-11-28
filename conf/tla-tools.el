@@ -43,10 +43,11 @@
 
 (defcustom tla-tools-jar
   (seq-find #'file-exists-p
-            (list "/Applications/TLA+ Toolbox.app/Contents/Eclipse/tla2tools.jar"
-                  (expand-file-name "~/.local/share/tla/tla2tools.jar")))
+            (delq nil (list (getenv "TLA2TOOLS_JAR")
+                            "/Applications/TLA+ Toolbox.app/Contents/Eclipse/tla2tools.jar"
+                            (expand-file-name "~/.local/share/tla/tla2tools.jar"))))
   "The tla2tools.jar that provides SANY, the PlusCal translator and TLC.
-The default is the copy in the TLA+ Toolbox, when it is installed."
+The default is $TLA2TOOLS_JAR, else the copy in the TLA+ Toolbox."
   :type '(choice (const :tag "Not installed" nil) file))
 
 (defcustom tla-tools-java "java"
@@ -66,11 +67,32 @@ The directory of the specification is always searched first."
   "Options for the Java VM that runs TLC, such as \"-Xmx8g\"."
   :type '(repeat string))
 
+(defun tla-tools--string-list-p (value)
+  "Return non-nil if VALUE is a list of strings."
+  (and (listp value) (seq-every-p #'stringp value)))
+
 (defcustom tla-tools-default-arguments '("--workers=auto" "--translate")
   "Arguments `tla-tools-menu' starts with.
 They apply until the arguments are set (\\`C-x s') or saved (\\`C-x C-s')
-in the menu."
-  :type '(repeat string))
+in the menu.  A project can set them in .dir-locals.el, for example to
+add \"--no-deadlock\"."
+  :type '(repeat string)
+  :safe #'tla-tools--string-list-p)
+
+(defcustom tla-tools-expect-regexp "\\`\\\\\\*[ \t]*Expect:[ \t]*\\(.+?\\)[ \t]*$"
+  "Regexp for what TLC must find, on the first line of a config file.
+Group 1 is \"pass\" for no error, or \"<Invariant> is violated\" for a
+config that must break that invariant, as in \"\\* Expect: pass\".  TLC
+runs of a config with such a line say whether TLC found what it expects.
+nil ignores the line."
+  :type '(choice (const :tag "Ignore" nil) regexp)
+  :safe (lambda (value) (or (null value) (stringp value))))
+
+(defcustom tla-tools-check-all-exclude nil
+  "Config file names that checking all configs skips, such as slow ones.
+They can still be checked one at a time."
+  :type '(repeat string)
+  :safe #'tla-tools--string-list-p)
 
 (defcustom tla-tools-show-trace t
   "Whether to show the error trace when TLC finds a violation."
@@ -121,19 +143,115 @@ JVM-OPTIONS go before the class path."
 (defvar-local tla-tools--spec nil
   "The specification file of an output or trace buffer.")
 
+(defvar-local tla-tools--config nil
+  "The TLC config file of an output or trace buffer, if it is about one.")
+
+(defvar-local tla-tools--output nil
+  "The output buffer whose error traces a trace buffer shows.")
+
 (defvar-local tla-tools--rerun nil
   "Function that repeats the run in an output buffer.")
 
 (defvar-local tla-tools--pending ""
   "Output received after the last complete line.")
 
+(defun tla-tools-config-spec (config)
+  "Return the specification that the TLC CONFIG file belongs to, or nil.
+It is the .tla file in the directory of CONFIG with the longest name
+that starts CONFIG's name: Foo.tla for Foo.cfg and FooSafety.cfg."
+  (let ((name (file-name-base config))
+        (dir (file-name-directory (expand-file-name config))))
+    (when-let* ((specs (seq-filter (lambda (spec) (string-prefix-p (file-name-base spec) name))
+                                   (directory-files dir t "\\.tla\\'" t))))
+      (car (sort specs :key (lambda (spec) (length (file-name-base spec))) :reverse t)))))
+
+(defun tla-tools-spec-configs (spec)
+  "Return the TLC config files that belong to the specification SPEC."
+  (let ((spec (expand-file-name spec)))
+    (seq-filter (lambda (config) (equal (tla-tools-config-spec config) spec))
+                (directory-files (file-name-directory spec) t
+                                 (concat "\\`" (regexp-quote (file-name-base spec))
+                                         ".*\\.cfg\\'")))))
+
+(defun tla-tools-config-expect (config)
+  "Return what the first line of CONFIG says TLC must find, or nil.
+The result is the text of group 1 of `tla-tools-expect-regexp'."
+  (when (and tla-tools-expect-regexp (file-readable-p config))
+    (with-temp-buffer
+      (insert-file-contents config nil 0 1000)
+      (when (looking-at tla-tools-expect-regexp)
+        (match-string-no-properties 1)))))
+
+(defun tla-tools--expected-violation (expect)
+  "Return the invariant that EXPECT says is violated, nil for a pass.
+Return t if EXPECT says something else."
+  (cond ((string-match-p "\\`pass\\_>" expect) nil)
+        ((string-match "\\`\\([^ \t]+\\) is violated" expect) (match-string 1 expect))
+        (t t)))
+
 (defun tla-tools--spec-file ()
   "Return the specification file the current buffer is about."
   (cond ((and (derived-mode-p 'tla-ts-mode) buffer-file-name) buffer-file-name)
         ((and (derived-mode-p 'tla-cfg-mode) buffer-file-name)
-         (concat (file-name-sans-extension buffer-file-name) ".tla"))
+         (or (tla-tools-config-spec buffer-file-name)
+             (user-error "No specification for %s" (file-name-nondirectory buffer-file-name))))
         (tla-tools--spec)
+        ((derived-mode-p 'tla-tools-results-mode) (tla-tools--result-spec))
         (t (user-error "Not in a TLA+ specification"))))
+
+(defvar tla-tools--chosen-configs (make-hash-table :test #'equal)
+  "The config file last checked for each specification file.")
+
+(defun tla-tools--known-config (spec args)
+  "Return the config to check SPEC with, without asking, or nil.
+It is the --config= in ARGS, the config of the current buffer, the one
+last checked, or the only one."
+  (let ((dir (file-name-directory spec)))
+    (cond ((transient-arg-value "--config=" args)
+           (expand-file-name (transient-arg-value "--config=" args) dir))
+          ((and (derived-mode-p 'tla-cfg-mode) buffer-file-name))
+          (tla-tools--config)
+          ((derived-mode-p 'tla-tools-results-mode) (tla-tools--result-config))
+          ((when-let* ((config (gethash spec tla-tools--chosen-configs)))
+             (and (file-exists-p config) config)))
+          (t (let ((configs (tla-tools-spec-configs spec)))
+               (and configs (null (cdr configs)) (car configs)))))))
+
+(defun tla-tools--config-annotation (config)
+  "Return the completion annotation for CONFIG: its Expect line."
+  (if-let* ((expect (tla-tools-config-expect config)))
+      (concat (make-string (max 1 (- 36 (length (file-name-nondirectory config)))) ?\s)
+              (propertize expect 'face 'completions-annotations))
+    ""))
+
+(defun tla-tools--read-spec-config (spec &optional prompt)
+  "Read one of the config files of SPEC with PROMPT, or nil if it has none."
+  (let ((dir (file-name-directory spec))
+        (configs (tla-tools-spec-configs spec)))
+    (when configs
+      (let* ((default (gethash spec tla-tools--chosen-configs))
+             (choice
+              (completing-read
+               (or prompt (format "Config for %s: " (file-name-nondirectory spec)))
+               (lambda (string predicate action)
+                 (if (eq action 'metadata)
+                     `(metadata (category . file)
+                                (annotation-function
+                                 . ,(lambda (name) (tla-tools--config-annotation
+                                                    (expand-file-name name dir))))
+                                (display-sort-function . identity))
+                   (complete-with-action action (mapcar #'file-name-nondirectory configs)
+                                         string predicate)))
+               nil t nil nil (and default (file-name-nondirectory default)))))
+        (when (string-empty-p choice)
+          (user-error "No config chosen"))
+        (expand-file-name choice dir)))))
+
+(defun tla-tools--output-name (spec config)
+  "Return the name of the output buffer for SPEC, or for its CONFIG."
+  (if config
+      (format "*TLC: %s*" (file-name-base config))
+    (format "*TLA+: %s*" (file-name-base spec))))
 
 (defun tla-tools--save-buffers (file)
   "Offer to save the modified TLA+ and TLC files in the directory of FILE."
@@ -145,15 +263,40 @@ JVM-OPTIONS go before the class path."
                               (member (file-name-extension buffer-file-name)
                                       '("tla" "cfg")))))))
 
-(defun tla-tools--output-buffer (file)
-  "Return the output buffer for the specification FILE."
-  (let ((buffer (get-buffer-create (format "*TLA+: %s*" (file-name-base file)))))
+(defun tla-tools--output-buffer (file &optional config)
+  "Return the output buffer for the specification FILE, or for its CONFIG.
+SANY and the PlusCal translator write to the specification's buffer,
+TLC to one buffer per config."
+  (let ((buffer (get-buffer-create (tla-tools--output-name file config))))
     (with-current-buffer buffer
       (unless (derived-mode-p 'tla-tools-output-mode)
         (tla-tools-output-mode))
       (setq default-directory (file-name-directory file)
-            tla-tools--spec file))
+            tla-tools--spec file
+            tla-tools--config config))
     buffer))
+
+(defun tla-tools--spec-outputs (spec)
+  "Return the output buffers of SPEC, most recently used first."
+  (seq-filter (lambda (buffer)
+                (and (eq (buffer-local-value 'major-mode buffer) 'tla-tools-output-mode)
+                     (equal (buffer-local-value 'tla-tools--spec buffer) spec)))
+              (buffer-list)))
+
+(defun tla-tools--live-p (buffer)
+  "Return non-nil if a tool runs in BUFFER."
+  (when-let* ((process (get-buffer-process buffer)))
+    (process-live-p process)))
+
+(defun tla-tools--current-output ()
+  "Return the output buffer the current buffer is about, or nil."
+  (cond ((derived-mode-p 'tla-tools-output-mode) (current-buffer))
+        ((derived-mode-p 'tla-tools-trace-mode) tla-tools--output)
+        ((derived-mode-p 'tla-tools-results-mode) (tla-tools--result-output))
+        (t (when-let* ((spec (ignore-errors (tla-tools--spec-file))))
+             (or (when-let* ((config (tla-tools--known-config spec nil)))
+                   (get-buffer (tla-tools--output-name spec config)))
+                 (car (tla-tools--spec-outputs spec)))))))
 
 (defun tla-tools--reset (buffer rerun)
   "Empty the output BUFFER for a new run that RERUN repeats."
@@ -274,12 +417,10 @@ Locations in the output link to the source.
   (funcall tla-tools--rerun))
 
 (defun tla-tools-show-output ()
-  "Show the output buffer of the current specification."
+  "Show the output buffer of the current config or specification."
   (interactive)
-  (let ((buffer (get-buffer (format "*TLA+: %s*" (file-name-base (tla-tools--spec-file))))))
-    (unless buffer
-      (user-error "No output for this specification yet"))
-    (display-buffer buffer)))
+  (display-buffer (or (tla-tools--current-output)
+                      (user-error "No output for this specification yet"))))
 
 
 ;;;; SANY
@@ -531,9 +672,10 @@ See `tla-tools-jar'."
     (insert-file-contents file)
     (re-search-forward "--\\(?:fair[ \t\n]+\\)?algorithm\\_>" nil t)))
 
-(defun tla-tools--translate (file args buffer on-success)
+(defun tla-tools--translate (file args buffer on-success &optional on-failure)
   "Translate the PlusCal in FILE with ARGS, in BUFFER, then call ON-SUCCESS.
-The translator's backup of the file is deleted unless it existed before."
+If the translation fails, call ON-FAILURE.  The translator's backup of
+the file is deleted unless it existed before."
   (let* ((backup (concat (file-name-sans-extension file) ".old"))
          (had-backup (file-exists-p backup)))
     (tla-tools--start
@@ -550,8 +692,10 @@ The translator's backup of the file is deleted unless it existed before."
               (funcall on-success))
              (t
               (tla-tools--insert "\nPlusCal translation failed\n" 'compilation-error)
-              (display-buffer buffer)
-              (message "PlusCal translation failed")))))))
+              (if on-failure
+                  (funcall on-failure)
+                (display-buffer buffer)
+                (message "PlusCal translation failed"))))))))
 
 (defun tla-tools-translate (&optional args)
   "Translate the PlusCal algorithm of the current specification.
@@ -592,6 +736,20 @@ ARGS are the arguments of `tla-tools-menu'."
 (defvar-local tla-tools--success nil
   "Non-nil once TLC reports that it found no error.")
 
+(defvar-local tla-tools--violations nil
+  "The invariants TLC found violated in the run.")
+
+(defvar-local tla-tools--outcome nil
+  "The result of the finished TLC run, as a plist.
+Keys: :summary, :status, :expect (the config's Expect line) and :verdict
+\(`expected', `unexpected', or nil without an Expect line).")
+
+(defvar-local tla-tools--quiet nil
+  "Non-nil if the TLC run must not pop up its output or trace.")
+
+(defvar-local tla-tools--on-done nil
+  "Function to call in the output buffer when the TLC run has ended.")
+
 (defvar tla-tools--running nil
   "The output buffers whose TLC is running.")
 
@@ -602,7 +760,8 @@ ARGS are the arguments of `tla-tools-menu'."
 (defun tla-tools--reset-tlc ()
   "Forget the results of the previous TLC run in this buffer."
   (setq tla-tools--stack nil tla-tools--traces nil tla-tools--errors nil
-        tla-tools--stats nil tla-tools--success nil))
+        tla-tools--stats nil tla-tools--success nil tla-tools--violations nil
+        tla-tools--outcome nil))
 
 (defun tla-tools--update-mode-line ()
   "Show the running TLC checks in the mode line."
@@ -612,7 +771,9 @@ ARGS are the arguments of `tla-tools-menu'."
                      (let ((distinct (plist-get (buffer-local-value 'tla-tools--stats buffer)
                                                 :distinct)))
                        (propertize (format " TLC:%s %s"
-                                           (file-name-base (buffer-local-value 'tla-tools--spec buffer))
+                                           (file-name-base
+                                            (or (buffer-local-value 'tla-tools--config buffer)
+                                                (buffer-local-value 'tla-tools--spec buffer)))
                                            (if distinct (format "%s states" distinct) "starting"))
                                    'face 'compilation-mode-line-run)))
                    tla-tools--running ""))
@@ -681,6 +842,8 @@ Messages nest, and markers can start mid-line."
      (when (string-match "Finished in \\([^ ]+\\)" text)
        (setq tla-tools--stats (plist-put tla-tools--stats :time (match-string 1 text)))))
     (2193 (setq tla-tools--success t)))
+  (when (and (= code 2110) (string-match "Invariant \\([^ \n]+\\) is violated" text))
+    (push (match-string 1 text) tla-tools--violations))
   (when (and (= class 1) (not (memq code '(2121 2264))))
     (push (string-trim text) tla-tools--errors))
   (let ((text (if (string-suffix-p "\n" text) text (concat text "\n"))))
@@ -739,13 +902,33 @@ A single variable is \"x = 1\"; several are \"/\\ x = 1\" lines."
         (split-string-and-unquote extra))
     ,(file-name-nondirectory file)))
 
-(defun tla-tools--config-file (file args)
-  "Return the TLC configuration for FILE from ARGS, or the FILE's own."
-  (let ((dir (file-name-directory file))
-        (config (transient-arg-value "--config=" args)))
-    (cond (config (expand-file-name config dir))
-          ((file-exists-p (concat (file-name-sans-extension file) ".cfg"))
-           (concat (file-name-sans-extension file) ".cfg")))))
+(defun tla-tools--verdict (expect status)
+  "Return whether the TLC run that ended with STATUS found what EXPECT says.
+The result is `expected', `unexpected', or nil if there is no EXPECT, it
+cannot be read, or the run was stopped."
+  (let ((violation (and expect (tla-tools--expected-violation expect))))
+    (cond ((or (null expect) (eq violation t) (eq status 'stopped)) nil)
+          ((if violation
+               (member violation tla-tools--violations)
+             (and tla-tools--success (null tla-tools--errors)))
+           'expected)
+          (t 'unexpected))))
+
+(defun tla-tools--tlc-headline (status)
+  "Return what the TLC run that ended with STATUS found, in one line."
+  (cond ((eq status 'stopped) "Stopped")
+        (tla-tools--errors
+         (truncate-string-to-width
+          (string-join (split-string
+                        (replace-regexp-in-string
+                         "This was probably caused by an error in the spec or model\\.\\|See the User Output or TLC Console for clues to what happened\\."
+                         "" (car (last tla-tools--errors)))
+                        "\n" t "[ \t]+")
+                       " ")
+          160 nil nil "…"))
+        (tla-tools--success "No error found")
+        ((eql status 0) "Finished")
+        (t (format "TLC exited with status %s" status))))
 
 (defun tla-tools--tlc-summary (status)
   "Return a summary of the TLC run that ended with STATUS."
@@ -757,19 +940,7 @@ A single variable is \"x = 1\"; several are \"/\\ x = 1\" lines."
                                      (format "depth %s" d))
                                    (plist-get stats :time)))
                    ", ")))
-    (concat (cond ((eq status 'stopped) "Stopped")
-                  (tla-tools--errors
-                   (truncate-string-to-width
-                    (string-join (split-string
-                                  (replace-regexp-in-string
-                                   "This was probably caused by an error in the spec or model\\.\\|See the User Output or TLC Console for clues to what happened\\."
-                                   "" (car (last tla-tools--errors)))
-                                  "\n" t "[ \t]+")
-                                 " ")
-                    160 nil nil "…"))
-                  (tla-tools--success "No error found")
-                  ((eql status 0) "Finished")
-                  (t (format "TLC exited with status %s" status)))
+    (concat (tla-tools--tlc-headline status)
             (if (string-empty-p numbers) "" (concat " (" numbers ")")))))
 
 (defun tla-tools--run-tlc (file args config buffer)
@@ -785,57 +956,399 @@ A single variable is \"x = 1\"; several are \"/\\ x = 1\" lines."
        (delete-directory metadir t)
        (setq tla-tools--running (delq (current-buffer) tla-tools--running))
        (tla-tools--update-mode-line)
-       (let ((summary (tla-tools--tlc-summary status))
-             (failed (or tla-tools--errors (not (memq status '(0 stopped))))))
-         (tla-tools--insert (format "\nTLC: %s\n" summary)
+       (let* ((summary (tla-tools--tlc-summary status))
+              (expect (tla-tools-config-expect config))
+              (verdict (tla-tools--verdict expect status))
+              (failed (if verdict
+                          (eq verdict 'unexpected)
+                        (or tla-tools--errors (not (memq status '(0 stopped))))))
+              (line (concat summary
+                            (pcase verdict
+                              ('expected ", as expected")
+                              ('unexpected (format "; UNEXPECTED, expected %s" expect))
+                              (_ "")))))
+         (setq tla-tools--outcome (list :summary summary :status status
+                                        :headline (tla-tools--tlc-headline status)
+                                        :expect expect :verdict verdict))
+         (tla-tools--insert (format "\nTLC: %s\n" line)
                             (if failed 'compilation-error 'success))
-         (message "TLC %s: %s" (file-name-base file) summary)
-         (cond ((and tla-tools--traces tla-tools-show-trace)
-                (tla-tools-show-trace))
-               (failed (display-buffer (current-buffer)))))))
+         (unless tla-tools--quiet
+           (message "TLC %s: %s" (file-name-base config) line)
+           (cond ((and tla-tools--traces tla-tools-show-trace)
+                  (tla-tools-show-trace))
+                 (failed (display-buffer (current-buffer)))))
+         (when tla-tools--on-done
+           (funcall tla-tools--on-done)))))
     (push buffer tla-tools--running)
     (tla-tools--update-mode-line)))
 
 (defun tla-tools-check (&optional args)
   "Check the model of the current specification with TLC.
+The config is the --config= in ARGS, the current config file, or the one
+checked last; a specification with several configs asks which one.
 ARGS are the arguments of `tla-tools-menu'.  With --translate, the
 PlusCal algorithm, if there is one, is translated first."
   (interactive (list (transient-args 'tla-tools-menu)))
   (let* ((file (tla-tools--spec-file))
-         (config (tla-tools--config-file file args))
-         (buffer (tla-tools--output-buffer file)))
-    (tla-tools--save-buffers file)
-    (unless config
-      (if (y-or-n-p (format "No %s.cfg; create one? " (file-name-base file)))
-          (tla-tools-new-config)
-        (user-error "TLC needs a configuration file")))
-    (when config
-      (tla-tools--reset buffer (lambda () (tla-tools-check args)))
-      (display-buffer buffer)
-      (if (and (member "--translate" args) (tla-tools--has-algorithm-p file))
-          (tla-tools--translate file args buffer
-                                (lambda () (tla-tools--run-tlc file args config buffer)))
-        (tla-tools--run-tlc file args config buffer)))))
+         (config (or (tla-tools--known-config file args)
+                     (tla-tools--read-spec-config file))))
+    (cond (config
+           (tla-tools--save-buffers file)
+           (tla-tools--check file config args))
+          ((y-or-n-p (format "No config for %s; create one? " (file-name-base file)))
+           (tla-tools-new-config))
+          (t (user-error "TLC needs a configuration file")))))
 
-(defun tla-tools-stop ()
-  "Stop the tool running for the current specification."
-  (interactive)
-  (let* ((buffer (get-buffer (format "*TLA+: %s*" (file-name-base (tla-tools--spec-file)))))
-         (process (and buffer (get-buffer-process buffer))))
-    (unless (and process (process-live-p process))
-      (user-error "Nothing is running"))
+(defun tla-tools-check-other (&optional args)
+  "Choose a config of the current specification and check it with TLC.
+ARGS are the arguments of `tla-tools-menu'."
+  (interactive (list (transient-args 'tla-tools-menu)))
+  (let* ((file (tla-tools--spec-file))
+         (config (or (tla-tools--read-spec-config file)
+                     (user-error "No config for %s" (file-name-base file)))))
+    (tla-tools--save-buffers file)
+    (tla-tools--check file config args)))
+
+(defun tla-tools--check (file config args &optional quiet on-done)
+  "Check FILE with TLC and CONFIG, with the menu ARGS.
+With QUIET, do not show the output or trace.  Call ON-DONE in the
+output buffer once the run has ended, or failed to start."
+  (let ((buffer (tla-tools--output-buffer file config)))
+    (puthash file config tla-tools--chosen-configs)
+    (tla-tools--reset buffer (lambda ()
+                               (tla-tools--save-buffers file)
+                               (tla-tools--check file config args)))
+    (with-current-buffer buffer
+      (setq tla-tools--quiet quiet
+            tla-tools--on-done on-done))
+    (unless quiet
+      (display-buffer buffer))
+    (if (and (member "--translate" args) (tla-tools--has-algorithm-p file))
+        (tla-tools--translate file args buffer
+                              (lambda () (tla-tools--run-tlc file args config buffer))
+                              (lambda ()
+                                (setq tla-tools--outcome
+                                      (list :summary "PlusCal translation failed" :status 'error
+                                            :expect (tla-tools-config-expect config)
+                                            :verdict (and (tla-tools-config-expect config)
+                                                          'unexpected)))
+                                (unless quiet (display-buffer buffer))
+                                (when on-done (funcall on-done))))
+      (tla-tools--run-tlc file args config buffer))
+    buffer))
+
+(defun tla-tools--stop-buffer (buffer)
+  "Stop the tool running in BUFFER."
+  (let ((process (get-buffer-process buffer)))
     (process-put process 'tla-tools-stopped t)
     (interrupt-process process)
     (run-at-time 3 nil (lambda ()
                          (when (process-live-p process)
                            (kill-process process))))))
 
+(defun tla-tools-stop ()
+  "Stop the tool running for the current buffer.
+In a results buffer, stop checking all configs.  When several tools run
+for the specification, ask which one to stop."
+  (interactive)
+  (if (derived-mode-p 'tla-tools-results-mode)
+      (tla-tools-results-stop)
+    (let* ((current (tla-tools--current-output))
+           (running (if (and current (tla-tools--live-p current))
+                        (list current)
+                      (seq-filter #'tla-tools--live-p
+                                  (tla-tools--spec-outputs (tla-tools--spec-file)))))
+           (buffer (cond ((null running) (user-error "Nothing is running"))
+                         ((null (cdr running)) (car running))
+                         (t (get-buffer (completing-read "Stop: " (mapcar #'buffer-name running)
+                                                         nil t))))))
+      (tla-tools--stop-buffer buffer))))
+
 (defun tla-tools--running-p ()
   "Return non-nil if a tool runs for the current specification."
-  (when-let* ((file (ignore-errors (tla-tools--spec-file)))
-              (buffer (get-buffer (format "*TLA+: %s*" (file-name-base file))))
-              (process (get-buffer-process buffer)))
-    (process-live-p process)))
+  (if (derived-mode-p 'tla-tools-results-mode)
+      (or tla-tools--results-queue
+          (and tla-tools--results-current (tla-tools--live-p tla-tools--results-current)))
+    (when-let* ((file (ignore-errors (tla-tools--spec-file))))
+      (seq-some #'tla-tools--live-p (tla-tools--spec-outputs file)))))
+
+
+;;;; Checking all configs
+
+(defvar-local tla-tools--results nil
+  "The config files of a results buffer, in order.")
+
+(defvar-local tla-tools--results-root nil
+  "The directory the config names of a results buffer are relative to.")
+
+(defvar-local tla-tools--results-args nil
+  "The `tla-tools-menu' arguments a results buffer checks with.")
+
+(defvar-local tla-tools--results-skipped nil
+  "The configs of a results buffer that checking all configs skips.")
+
+(defvar-local tla-tools--results-queue nil
+  "The configs of a results buffer waiting to be checked.")
+
+(defvar-local tla-tools--results-current nil
+  "The output buffer of the config a results buffer is checking.")
+
+(defvar-local tla-tools--results-timer nil
+  "The timer that redraws a results buffer while it checks.")
+
+(defvar-local tla-tools--results-total 0
+  "The number of configs the results buffer started checking.")
+
+(defun tla-tools--result-config ()
+  "Return the config file on the line at point in a results buffer."
+  (tabulated-list-get-id))
+
+(defun tla-tools--result-spec ()
+  "Return the specification of the config at point in a results buffer."
+  (when-let* ((config (or (tla-tools--result-config) (car tla-tools--results))))
+    (tla-tools-config-spec config)))
+
+(defun tla-tools--result-output (&optional config)
+  "Return the output buffer of CONFIG, or of the config at point, or nil."
+  (when-let* ((config (or config (tla-tools--result-config))))
+    (get-buffer (tla-tools--output-name (tla-tools-config-spec config) config))))
+
+(defun tla-tools--expect-label (expect)
+  "Return EXPECT without its explanation in parentheses."
+  (and expect (replace-regexp-in-string "[ \t]*(.*\\'" "" expect)))
+
+(defun tla-tools--result-columns (config)
+  "Return the result, states, time and summary of CONFIG, as strings."
+  (let* ((output (tla-tools--result-output config))
+         (outcome (and output (buffer-local-value 'tla-tools--outcome output)))
+         (stats (and output (buffer-local-value 'tla-tools--stats output)))
+         (result
+          (cond ((member config tla-tools--results-queue) '("queued" shadow))
+                ((and output (tla-tools--live-p output)) '("running" compilation-mode-line-run))
+                (outcome
+                 (pcase (plist-get outcome :verdict)
+                   ('expected '("ok" success))
+                   ('unexpected '("FAIL" error))
+                   (_ (cond ((eq (plist-get outcome :status) 'stopped) '("stopped" warning))
+                            ((or (buffer-local-value 'tla-tools--errors output)
+                                 (not (eql (plist-get outcome :status) 0)))
+                             '("error" error))
+                            (t '("done" success))))))
+                ((member config tla-tools--results-skipped) '("skipped" shadow))
+                (t '("" nil)))))
+    (list (propertize (car result) 'face (cadr result))
+          (or (plist-get stats :distinct) "")
+          (or (plist-get stats :time) "")
+          (or (plist-get outcome :headline) (plist-get outcome :summary) ""))))
+
+(defun tla-tools--results-entries ()
+  "Return the `tabulated-list-entries' of the current results buffer."
+  (mapcar (lambda (config)
+            (pcase-let ((`(,result ,states ,time ,summary) (tla-tools--result-columns config)))
+              (list config
+                    (vector (file-relative-name config tla-tools--results-root)
+                            (or (tla-tools--expect-label (tla-tools-config-expect config)) "")
+                            result states time summary))))
+          tla-tools--results))
+
+(defun tla-tools--results-refresh (&optional buffer)
+  "Redraw the results BUFFER, or the current one."
+  (with-current-buffer (or buffer (current-buffer))
+    (setq mode-line-process
+          (when (tla-tools--running-p)
+            `(":" (:propertize ,(format "run %d/%d"
+                                        (- tla-tools--results-total
+                                           (length tla-tools--results-queue))
+                                        tla-tools--results-total)
+                               face compilation-mode-line-run))))
+    (tabulated-list-print t)))
+
+(defun tla-tools--results-tally ()
+  "Return a summary of the verdicts in the current results buffer."
+  (let ((counts (make-hash-table :test #'equal)))
+    (dolist (config tla-tools--results)
+      (unless (member config tla-tools--results-skipped)
+        (let ((result (substring-no-properties (car (tla-tools--result-columns config)))))
+          (puthash result (1+ (gethash result counts 0)) counts))))
+    (string-join (delq nil (mapcar (lambda (result)
+                                     (when-let* ((n (gethash result counts)))
+                                       (format "%d %s" n result)))
+                                   '("ok" "FAIL" "error" "done" "stopped")))
+                 ", ")))
+
+(defun tla-tools--results-next (results)
+  "Check the next queued config of the RESULTS buffer."
+  (when (buffer-live-p results)
+    (with-current-buffer results
+      (setq tla-tools--results-current nil)
+      (while (and (null tla-tools--results-current) tla-tools--results-queue)
+        (let ((config (pop tla-tools--results-queue)))
+          (condition-case err
+              (setq tla-tools--results-current
+                    (tla-tools--check (tla-tools-config-spec config) config
+                                      tla-tools--results-args t
+                                      (lambda () (tla-tools--results-next results))))
+            (error (message "TLC %s: %s" (file-name-base config) (error-message-string err))))))
+      (unless tla-tools--results-current
+        (when (timerp tla-tools--results-timer)
+          (cancel-timer tla-tools--results-timer))
+        (setq tla-tools--results-timer nil)
+        (message "TLC: %s" (tla-tools--results-tally)))
+      (tla-tools--results-refresh))))
+
+(defun tla-tools--results-start (configs)
+  "Check CONFIGS one after another in the current results buffer."
+  (when (tla-tools--running-p)
+    (user-error "Still checking; stop it first"))
+  (tla-tools--save-buffers (file-name-as-directory tla-tools--results-root))
+  (setq tla-tools--results-queue configs
+        tla-tools--results-total (length configs))
+  (let ((results (current-buffer)))
+    (setq tla-tools--results-timer
+          (run-at-time 1 1 (lambda ()
+                             (when (and (buffer-live-p results) (get-buffer-window results t))
+                               (tla-tools--results-refresh results)))))
+    (tla-tools--results-next results)))
+
+(defun tla-tools--results-set-format ()
+  "Make the Config and Expect columns of the results buffer fit."
+  (let ((width (lambda (strings)
+                 (1+ (apply #'max 6 (mapcar #'string-width strings))))))
+    (setq tabulated-list-format
+          (vector (list "Config" (funcall width (mapcar (lambda (config)
+                                                          (file-relative-name
+                                                           config tla-tools--results-root))
+                                                        tla-tools--results))
+                        t)
+                  (list "Expect" (funcall width (mapcar (lambda (config)
+                                                          (or (tla-tools--expect-label
+                                                               (tla-tools-config-expect config))
+                                                              ""))
+                                                        tla-tools--results))
+                        t)
+                  '("Result" 8 t) '("States" 10 nil :right-align t) '("Time" 10 nil)
+                  '("Summary" 0 nil)))
+    (tabulated-list-init-header)))
+
+(defun tla-tools--check-configs (name root configs args)
+  "Check CONFIGS one after another with ARGS, in a results buffer for NAME.
+Config names are shown relative to ROOT.  Configs in
+`tla-tools-check-all-exclude' are skipped."
+  (unless configs
+    (user-error "No TLC configs in %s" name))
+  (let ((exclude tla-tools-check-all-exclude)
+        (buffer (get-buffer-create (format "*TLC results: %s*" name))))
+    (with-current-buffer buffer
+      (unless (derived-mode-p 'tla-tools-results-mode)
+        (tla-tools-results-mode))
+      (when (tla-tools--running-p)
+        (user-error "Still checking %s; stop it first" name))
+      (setq default-directory root
+            tla-tools--results configs
+            tla-tools--results-root root
+            tla-tools--results-args args
+            tla-tools--results-skipped
+            (seq-filter (lambda (config) (member (file-name-nondirectory config) exclude))
+                        configs))
+      (tla-tools--results-set-format)
+      (tla-tools--results-start (seq-difference configs tla-tools--results-skipped)))
+    (pop-to-buffer buffer)))
+
+(defun tla-tools-check-all (&optional args)
+  "Check all the configs of the current specification with TLC.
+The results are listed in a table.  ARGS are the arguments of
+`tla-tools-menu'; --config= is ignored."
+  (interactive (list (transient-args 'tla-tools-menu)))
+  (let ((file (tla-tools--spec-file)))
+    (tla-tools--check-configs (file-name-base file) (file-name-directory file)
+                              (tla-tools-spec-configs file)
+                              (seq-remove (lambda (arg) (string-prefix-p "--config=" arg)) args))))
+
+(defun tla-tools-check-directory (directory &optional args)
+  "Check the TLC configs in DIRECTORY and its subdirectories.
+Only configs that belong to a specification are checked.  ARGS are the
+arguments of `tla-tools-menu'; --config= is ignored."
+  (interactive (list (read-directory-name "Check the configs in: " nil nil t)
+                     (transient-args 'tla-tools-menu)))
+  (let* ((directory (file-name-as-directory (expand-file-name directory)))
+         (configs (seq-filter #'tla-tools-config-spec
+                              (directory-files-recursively
+                               directory "\\.cfg\\'" nil
+                               (lambda (dir)
+                                 (not (string-match-p "\\`\\.\\|\\`node_modules\\'"
+                                                      (file-name-nondirectory dir))))))))
+    (tla-tools--check-configs (file-name-nondirectory (directory-file-name directory))
+                              directory (sort configs)
+                              (seq-remove (lambda (arg) (string-prefix-p "--config=" arg)) args))))
+
+(defun tla-tools-results-stop ()
+  "Stop checking the configs of this results buffer."
+  (interactive)
+  (setq tla-tools--results-queue nil)
+  (if (and tla-tools--results-current (tla-tools--live-p tla-tools--results-current))
+      (tla-tools--stop-buffer tla-tools--results-current)
+    (tla-tools--results-next (current-buffer))))
+
+(defun tla-tools-results-rerun-failed ()
+  "Check again the configs whose result is FAIL, error or stopped."
+  (interactive)
+  (tla-tools--results-start
+   (seq-filter (lambda (config)
+                 (member (substring-no-properties (car (tla-tools--result-columns config)))
+                         '("FAIL" "error" "stopped")))
+               tla-tools--results)))
+
+(defun tla-tools-results-rerun ()
+  "Check all the configs of this results buffer again, except skipped ones."
+  (interactive)
+  (tla-tools--results-start (seq-difference tla-tools--results tla-tools--results-skipped)))
+
+(defun tla-tools-results-check ()
+  "Check the config at point, showing its output."
+  (interactive)
+  (let ((config (or (tla-tools--result-config) (user-error "No config here"))))
+    (tla-tools--save-buffers config)
+    (tla-tools--check (tla-tools-config-spec config) config tla-tools--results-args)))
+
+(defun tla-tools-results-show-output ()
+  "Show the output of the config at point."
+  (interactive)
+  (display-buffer (or (tla-tools--result-output) (user-error "Not checked yet"))))
+
+(defun tla-tools-results-visit-config ()
+  "Visit the config file at point."
+  (interactive)
+  (find-file-other-window (or (tla-tools--result-config) (user-error "No config here"))))
+
+(defvar-keymap tla-tools-results-mode-map
+  :doc "Keymap for `tla-tools-results-mode'."
+  :parent tabulated-list-mode-map
+  "RET" #'tla-tools-results-show-output
+  "o" #'tla-tools-results-show-output
+  "t" #'tla-tools-show-trace
+  "e" #'tla-tools-results-visit-config
+  "c" #'tla-tools-results-check
+  "g" #'tla-tools-results-rerun-failed
+  "G" #'tla-tools-results-rerun
+  "k" #'tla-tools-results-stop
+  "?" #'tla-tools-menu)
+
+(define-derived-mode tla-tools-results-mode tabulated-list-mode "TLC results"
+  "Mode for the results of checking many TLC configs.
+Result is ok when TLC found what the config's Expect line says, FAIL
+when it did not, and done or error for configs without one.
+
+\\{tla-tools-results-mode-map}"
+  (setq tabulated-list-format
+        [("Config" 36 t) ("Expect" 30 t) ("Result" 8 t)
+         ("States" 10 nil :right-align t) ("Time" 9 nil) ("Summary" 0 nil)])
+  (setq tabulated-list-padding 1)
+  (setq tabulated-list-entries #'tla-tools--results-entries)
+  (add-hook 'kill-buffer-hook
+            (lambda () (when (timerp tla-tools--results-timer)
+                         (cancel-timer tla-tools--results-timer)))
+            nil t)
+  (tabulated-list-init-header))
 
 
 ;;;; Trace viewer
@@ -890,8 +1403,7 @@ PlusCal algorithm, if there is one, is translated first."
 
 (defun tla-tools--render-trace ()
   "Draw the trace `tla-tools--trace-index' in the current trace buffer."
-  (let* ((traces (reverse (buffer-local-value
-                           'tla-tools--traces (tla-tools--output-buffer tla-tools--spec))))
+  (let* ((traces (reverse (buffer-local-value 'tla-tools--traces tla-tools--output)))
          (trace (nth tla-tools--trace-index traces))
          (inhibit-read-only t)
          previous)
@@ -957,17 +1469,21 @@ Each state lists the variables, marking with * those the step changed.
   (setq truncate-lines t))
 
 (defun tla-tools-show-trace ()
-  "Show the latest TLC error trace of the current specification."
+  "Show the latest TLC error trace of the current config or specification."
   (interactive)
-  (let* ((file (tla-tools--spec-file))
-         (output (get-buffer (format "*TLA+: %s*" (file-name-base file)))))
+  (let ((output (tla-tools--current-output)))
     (unless (and output (buffer-local-value 'tla-tools--traces output))
-      (user-error "No error trace for %s" (file-name-base file)))
-    (let ((buffer (get-buffer-create (format "*TLC trace: %s*" (file-name-base file)))))
+      (user-error "No error trace%s"
+                  (if output (concat " in " (buffer-name output)) "")))
+    (let* ((spec (buffer-local-value 'tla-tools--spec output))
+           (config (buffer-local-value 'tla-tools--config output))
+           (buffer (get-buffer-create (format "*TLC trace: %s*" (file-name-base (or config spec))))))
       (with-current-buffer buffer
         (tla-tools-trace-mode)
-        (setq tla-tools--spec file
-              default-directory (file-name-directory file)
+        (setq tla-tools--spec spec
+              tla-tools--config config
+              tla-tools--output output
+              default-directory (file-name-directory spec)
               tla-tools--trace-index 0)
         (tla-tools--render-trace))
       (display-buffer buffer))))
@@ -1009,8 +1525,7 @@ Each state lists the variables, marking with * those the step changed.
 
 (defun tla-tools--trace-switch (delta)
   "Show the trace DELTA traces away from the current one."
-  (let* ((count (length (buffer-local-value
-                         'tla-tools--traces (tla-tools--output-buffer tla-tools--spec))))
+  (let* ((count (length (buffer-local-value 'tla-tools--traces tla-tools--output)))
          (index (+ tla-tools--trace-index delta)))
     (unless (< -1 index count)
       (user-error "No %s trace" (if (> delta 0) "next" "previous")))
@@ -1150,12 +1665,21 @@ Each state lists the variables, marking with * those the step changed.
        "\\* CHECK_DEADLOCK FALSE\n"))))
 
 (defun tla-tools-new-config ()
-  "Create the TLC configuration for the current specification.
+  "Create a TLC configuration for the current specification.
 It names Spec, or Init and Next, the constants, and the operators that
-look like invariants.  Fill in the constant values before checking."
+look like invariants.  Fill in the constant values before checking.
+The file is Spec.cfg; when the specification has configs, ask for the
+name, which must start with the specification's."
   (interactive)
   (let* ((file (tla-tools--spec-file))
-         (config (concat (file-name-sans-extension file) ".cfg"))
+         (base (file-name-base file))
+         (config (if (tla-tools-spec-configs file)
+                     (let ((name (read-string "New config: " base)))
+                       (unless (string-prefix-p base name)
+                         (user-error "The name must start with %s" base))
+                       (expand-file-name (concat (file-name-sans-extension name) ".cfg")
+                                         (file-name-directory file)))
+                   (concat (file-name-sans-extension file) ".cfg")))
          (create (or (not (file-exists-p config))
                      (y-or-n-p (format "Replace %s? " (file-name-nondirectory config))))))
     (when create
@@ -1173,18 +1697,22 @@ look like invariants.  Fill in the constant values before checking."
 ;;;; Menu
 
 (defun tla-tools--read-config (prompt _initial-input _history)
-  "Read a TLC configuration file with PROMPT, relative to the specification."
-  (let ((dir (file-name-directory (tla-tools--spec-file))))
-    (file-relative-name
-     (read-file-name prompt dir nil t nil
-                     (lambda (name) (or (file-directory-p name) (string-suffix-p ".cfg" name))))
-     dir)))
+  "Read a config of the current specification with PROMPT."
+  (let ((file (tla-tools--spec-file)))
+    (file-name-nondirectory
+     (or (tla-tools--read-spec-config file prompt)
+         (user-error "No config for %s" (file-name-base file))))))
 
 (defun tla-tools--menu-description ()
   "Return the heading of `tla-tools-menu'."
-  (let ((file (ignore-errors (tla-tools--spec-file))))
+  (let* ((file (ignore-errors (tla-tools--spec-file)))
+         (config (and file (tla-tools--known-config file nil))))
     (concat (propertize "TLA+ " 'face 'transient-heading)
             (if file (propertize (file-name-nondirectory file) 'face 'transient-value) "")
+            (if config
+                (concat (propertize "  config " 'face 'transient-heading)
+                        (propertize (file-name-nondirectory config) 'face 'transient-value))
+              "")
             (if (tla-tools--running-p) (propertize "  running" 'face 'compilation-mode-line-run) ""))))
 
 ;;;###autoload (autoload 'tla-tools-menu "tla-tools" nil t)
@@ -1207,6 +1735,9 @@ look like invariants.  Fill in the constant values before checking."
     ("-l" "Add missing labels" "--label")]]
   [["Model"
     ("c" "Check" tla-tools-check)
+    ("C" "Check config…" tla-tools-check-other)
+    ("a" "Check all configs" tla-tools-check-all)
+    ("A" "Check directory…" tla-tools-check-directory)
     ("k" "Stop" tla-tools-stop :inapt-if-not tla-tools--running-p)
     ("n" "New config file" tla-tools-new-config)]
    ["Specification"
