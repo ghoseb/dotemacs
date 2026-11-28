@@ -32,6 +32,7 @@
 (declare-function flycheck-define-command-checker "flycheck" (symbol docstring &rest properties))
 (declare-function flycheck-error-new-at "flycheck" (line column &optional level message &rest args))
 (declare-function flycheck-buffer "flycheck" ())
+(declare-function flycheck-define-generic-checker "flycheck" (symbol docstring &rest properties))
 
 
 ;;;; Options
@@ -99,11 +100,19 @@ They can still be checked one at a time."
   :type 'boolean)
 
 (defcustom tla-tools-flycheck t
-  "Whether `tla-tools-mode' checks the buffer with SANY through flycheck."
+  "Whether `tla-tools-mode' checks the buffer through flycheck.
+Specifications are checked with SANY, and TLC config files with TLC if
+`tla-tools-flycheck-configs' is non-nil."
+  :type 'boolean)
+
+(defcustom tla-tools-flycheck-configs t
+  "Whether flycheck checks TLC config files with TLC.
+TLC reads the config against its specification and stops before it
+checks the model.  Each check starts a Java VM."
   :type 'boolean)
 
 (defcustom tla-tools-flycheck-check-on '(save mode-enabled)
-  "When flycheck runs SANY, as in `flycheck-check-syntax-automatically'.
+  "When flycheck checks, as in `flycheck-check-syntax-automatically'.
 Each check starts a Java VM, so the default does not check while typing."
   :type '(set (const save) (const idle-change) (const new-line)
               (const mode-enabled) (const idle-buffer-switch)))
@@ -1804,6 +1813,195 @@ name, which must start with the specification's."
         (goto-char (point-min))))))
 
 
+;;;; Checking config files
+
+;; TLC reads the config and checks it against the specification before
+;; it computes the initial states, so a check stops TLC there.
+
+(defconst tla-tools--config-checked-regexp
+  (concat "STARTMSG " (regexp-opt '("2189" "2190" "2193" "2200")) ":")
+  "Regexp for the TLC messages that show it has accepted the config.
+Computing initial states, finished them, success, and progress.")
+
+(defconst tla-tools--config-check-timeout 30
+  "Seconds after which a config check stops TLC.
+TLC can take long to evaluate constants and ASSUME before it would stop.")
+
+(defun tla-tools--config-check-filter (process text)
+  "Collect TLC's output TEXT, and stop PROCESS once it accepts the config."
+  (let ((from (max 0 (- (length (process-get process 'output)) 40))))
+    (process-put process 'output (concat (process-get process 'output) text))
+    ;; Search from before TEXT: a marker can be split between chunks.
+    (when (string-match-p tla-tools--config-checked-regexp (process-get process 'output) from)
+      (delete-process process))))
+
+(defun tla-tools--tlc-messages (output)
+  "Return the complete TLC tool-mode messages in OUTPUT as (CODE CLASS TEXT).
+They are in the order they end; a message keeps only its own text, not
+that of messages nested in it."
+  (let ((start 0) messages stack)
+    (while (string-match tla-tools--marker-regexp output start)
+      (let ((text (substring output start (match-beginning 0))))
+        (when stack
+          (setf (nth 2 (car stack)) (concat (nth 2 (car stack)) text)))
+        (setq start (match-end 0))
+        (if (match-beginning 1)
+            (push (list (string-to-number (match-string 1 output))
+                        (string-to-number (match-string 2 output))
+                        "")
+                  stack)
+          (when stack (push (pop stack) messages)))))
+    (nreverse messages)))
+
+(defun tla-tools--config-name-position (name)
+  "Return the position of the name matching regexp NAME in the current
+config, outside comments."
+  (save-excursion
+    (goto-char (point-min))
+    (cl-loop while (re-search-forward (concat "\\_<" name "\\_>") nil t)
+             unless (nth 8 (save-excursion (syntax-ppss (match-beginning 0))))
+             return (match-beginning 0))))
+
+(defun tla-tools--config-error-position (message)
+  "Return the position in the current config that TLC MESSAGE is about.
+It is the line the message names, else the name it says is undefined
+or unknown, else a missing constant's CONSTANT keyword, else nil."
+  (cond
+   ((string-match "at line \\([0-9]+\\)" message)
+    (save-excursion
+      (goto-char (point-min))
+      (forward-line (1- (string-to-number (match-string 1 message))))
+      (point)))
+   ((and (or (string-match "undefined identifier \\([^ \n.]+\\)" message)
+             (string-match "\\`The [a-z ]+ \\([^ \n]+\\) specified in the configuration file"
+                           message))
+         (tla-tools--config-name-position (regexp-quote (match-string 1 message)))))
+   ((string-match-p "\\`The constant parameter .* is not assigned" message)
+    (tla-tools--config-name-position "CONSTANTS?"))))
+
+(defun tla-tools--config-missing-values ()
+  "Return the constants in the current config whose value is missing.
+Each is (POSITION NAME OPERATOR), where OPERATOR is = or <-."
+  (save-excursion
+    (goto-char (point-min))
+    (let ((keyword (concat "\\(?:" (regexp-opt tla-cfg-keywords 'symbols) "\\|\\'\\)"))
+          missing)
+      (while (re-search-forward tla-cfg--assignment-regexp nil t)
+        (let ((name (match-beginning 1))
+              (text (match-string-no-properties 1))
+              (operator (string-trim (buffer-substring-no-properties (match-end 1) (point)))))
+          (unless (nth 8 (save-excursion (syntax-ppss name)))
+            (forward-comment (buffer-size))
+            (when (looking-at keyword)
+              (push (list name text operator) missing)))))
+      (nreverse missing))))
+
+(defun tla-tools--config-flycheck-errors (output checker)
+  "Return the CHECKER errors for the TLC OUTPUT of a check of the current config."
+  (let* ((messages (tla-tools--tlc-messages output))
+         (errors (seq-filter (lambda (m) (or (= (nth 1 m) 1) (= (car m) 5006))) messages)))
+    ;; 1000 only says TLC threw: the 5006 in it says where.
+    (when (assq 5006 errors)
+      (setq errors (seq-remove (lambda (m) (= (car m) 1000)) errors)))
+    (cond
+     ;; TLC reads the next keyword as the value, so its errors are about
+     ;; the config it misread.
+     ((when-let* ((missing (tla-tools--config-missing-values)))
+        (mapcar (pcase-lambda (`(,pos ,name ,operator))
+                   (save-excursion
+                     (goto-char pos)
+                     (flycheck-error-new-at
+                      (line-number-at-pos) (1+ (current-column)) 'error
+                      (format (if (equal operator "<-") "No definition substituted for %s"
+                                "No value for %s")
+                              name)
+                      :end-column (+ 1 (current-column) (length name))
+                      :checker checker :buffer (current-buffer))))
+                missing)))
+     ((assq 3002 messages)              ; Parsing or semantic analysis failed.
+      (list (flycheck-error-new-at
+             1 nil 'error
+             (format "%s does not parse; check it with SANY"
+                     (file-name-nondirectory (tla-tools-config-spec buffer-file-name)))
+             :checker checker :buffer (current-buffer))))
+     (t (tla-tools--config-flycheck-errors-1 errors checker)))))
+
+(defun tla-tools--config-flycheck-errors-1 (messages checker)
+  "Return the CHECKER errors for the TLC error MESSAGES about the current config."
+  (mapcar
+   (lambda (m)
+     (let* ((text (string-join (split-string (nth 2 m) "\n" t "[ \t]+") " "))
+            (pos (or (tla-tools--config-error-position text) (point-min))))
+       ;; The error is shown at the line.
+       (setq text (replace-regexp-in-string
+                   "\\`TLC found an error in the configuration file at line [0-9]+ " "" text))
+       (save-excursion
+         (goto-char pos)
+         (flycheck-error-new-at
+          (line-number-at-pos) (1+ (current-column)) 'error text
+          :end-column (and (looking-at "\\_<[^ \t\n]+")
+                           (1+ (- (match-end 0) (line-beginning-position))))
+          :checker checker :buffer (current-buffer)))))
+   messages))
+
+(defun tla-tools--config-flycheck-start (checker callback)
+  "Check the current config with TLC for CHECKER, then call CALLBACK.
+The unsaved buffer text is checked, against the saved specification."
+  (let* ((buffer (current-buffer))
+         (spec (tla-tools-config-spec buffer-file-name))
+         (dir (make-temp-file "tla-tools-config" t))
+         (config (expand-file-name (file-name-nondirectory buffer-file-name) dir))
+         (default-directory (file-name-directory spec))
+         process)
+    (let ((coding-system-for-write 'utf-8-unix))
+      (write-region nil nil config nil 'silent))
+    (setq process
+          (make-process
+           :name "tla-tools-config-check"
+           :command `(,tla-tools-java
+                      ,@(tla-tools--java-arguments default-directory nil "tlc2.TLC")
+                      "-tool" "-workers" "1" "-metadir" ,(expand-file-name "states" dir)
+                      "-config" ,config ,(file-name-nondirectory spec))
+           :connection-type 'pipe
+           :noquery t
+           :filter #'tla-tools--config-check-filter
+           :sentinel (lambda (process _event)
+                       (unless (process-live-p process)
+                         (when-let* ((timer (process-get process 'timer))) (cancel-timer timer))
+                         (ignore-errors (delete-directory dir t))
+                         (when (buffer-live-p buffer)
+                           (if (process-get process 'timed-out)
+                               (funcall callback 'errored
+                                        (format "TLC did not read the config within %d s"
+                                                tla-tools--config-check-timeout))
+                             (condition-case err
+                                 (funcall callback 'finished
+                                          (with-current-buffer buffer
+                                            (tla-tools--config-flycheck-errors
+                                             (process-get process 'output) checker)))
+                               (error (funcall callback 'errored (error-message-string err))))))))))
+    (process-put process 'output "")
+    (process-put process 'timer
+                 (run-at-time tla-tools--config-check-timeout nil
+                              (lambda ()
+                                (when (process-live-p process)
+                                  (process-put process 'timed-out t)
+                                  (delete-process process)))))
+    process))
+
+(with-eval-after-load 'flycheck
+  (flycheck-define-generic-checker 'tla-tlc-config
+    "Check a TLC config file against its specification with TLC.
+TLC stops once it has read the config, before it checks the model."
+    :start #'tla-tools--config-flycheck-start
+    :interrupt (lambda (_checker process) (when (processp process) (delete-process process)))
+    :modes '(tla-cfg-mode)
+    :predicate (lambda () (and tla-tools-flycheck-configs
+                               buffer-file-name tla-tools-jar (file-exists-p tla-tools-jar)
+                               (tla-tools-config-spec buffer-file-name))))
+  (add-to-list 'flycheck-checkers 'tla-tlc-config))
+
+
 ;;;; Menu
 
 (defun tla-tools--read-config (prompt _initial-input _history)
@@ -1871,9 +2069,12 @@ name, which must start with the specification's."
 (define-minor-mode tla-tools-mode
   "Minor mode to run the TLA+ tools from a specification or TLC config.
 \\<tla-tools-mode-map>\\[tla-tools-menu] opens `tla-tools-menu'.  With
-`tla-tools-flycheck', specifications are checked with SANY."
+`tla-tools-flycheck', specifications are checked with SANY, and with
+`tla-tools-flycheck-configs', config files with TLC."
   :keymap tla-tools-mode-map
-  (when (and tla-tools-mode tla-tools-flycheck (derived-mode-p 'tla-ts-mode)
+  (when (and tla-tools-mode tla-tools-flycheck
+             (or (derived-mode-p 'tla-ts-mode)
+                 (and tla-tools-flycheck-configs (derived-mode-p 'tla-cfg-mode)))
              (require 'flycheck nil t))
     (setq-local flycheck-tla-sany-executable tla-tools-java)
     (setq-local flycheck-check-syntax-automatically tla-tools-flycheck-check-on)
