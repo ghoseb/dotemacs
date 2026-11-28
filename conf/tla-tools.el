@@ -1,0 +1,1239 @@
+;;; tla-tools.el --- SANY, PlusCal and TLC for tla-ts-mode  -*- lexical-binding: t; -*-
+
+;;; Commentary:
+
+;; Runs the TLA+ tools in tla2tools.jar on the specification in the
+;; current buffer:
+;;
+;; - SANY checks syntax, semantics and levels as a flycheck checker,
+;;   and on demand.
+;; - The PlusCal translator rewrites the translation in the file.
+;; - TLC checks the model.  Its tool-mode output becomes a compilation
+;;   buffer whose locations link to the source, and its counterexamples
+;;   open in a trace viewer that highlights the variables each step
+;;   changes.
+;;
+;; `tla-tools-menu', on C-c C-c in `tla-tools-mode', is a transient menu
+;; with the TLC and PlusCal options and every command.  `tla-cfg-mode'
+;; edits TLC configuration files.
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'compile)
+(require 'outline)
+(require 'pulse)
+(require 'transient)
+(require 'tla-ts-mode)
+
+(defvar flycheck-checkers)
+(defvar flycheck-check-syntax-automatically)
+(defvar flycheck-tla-sany-executable)
+(declare-function flycheck-define-command-checker "flycheck" (symbol docstring &rest properties))
+(declare-function flycheck-error-new-at "flycheck" (line column &optional level message &rest args))
+(declare-function flycheck-buffer "flycheck" ())
+
+
+;;;; Options
+
+(defgroup tla-tools nil
+  "Run SANY, the PlusCal translator and TLC on TLA+ specifications."
+  :group 'tla-ts
+  :prefix "tla-tools-")
+
+(defcustom tla-tools-jar
+  (seq-find #'file-exists-p
+            (list "/Applications/TLA+ Toolbox.app/Contents/Eclipse/tla2tools.jar"
+                  (expand-file-name "~/.local/share/tla/tla2tools.jar")))
+  "The tla2tools.jar that provides SANY, the PlusCal translator and TLC.
+The default is the copy in the TLA+ Toolbox, when it is installed."
+  :type '(choice (const :tag "Not installed" nil) file))
+
+(defcustom tla-tools-java "java"
+  "The Java executable that runs the TLA+ tools."
+  :type 'string)
+
+(defcustom tla-tools-classpath nil
+  "Jars to add to the class path, such as the TLA+ Community Modules."
+  :type '(repeat file))
+
+(defcustom tla-tools-library-path nil
+  "Directories to search for imported modules.
+The directory of the specification is always searched first."
+  :type '(repeat directory))
+
+(defcustom tla-tools-tlc-java-options '("-XX:+UseParallelGC")
+  "Options for the Java VM that runs TLC, such as \"-Xmx8g\"."
+  :type '(repeat string))
+
+(defcustom tla-tools-default-arguments '("--workers=auto" "--translate")
+  "Arguments `tla-tools-menu' starts with.
+They apply until the arguments are set (\\`C-x s') or saved (\\`C-x C-s')
+in the menu."
+  :type '(repeat string))
+
+(defcustom tla-tools-show-trace t
+  "Whether to show the error trace when TLC finds a violation."
+  :type 'boolean)
+
+(defcustom tla-tools-flycheck t
+  "Whether `tla-tools-mode' checks the buffer with SANY through flycheck."
+  :type 'boolean)
+
+(defcustom tla-tools-flycheck-check-on '(save mode-enabled)
+  "When flycheck runs SANY, as in `flycheck-check-syntax-automatically'.
+Each check starts a Java VM, so the default does not check while typing."
+  :type '(set (const save) (const idle-change) (const new-line)
+              (const mode-enabled) (const idle-buffer-switch)))
+
+(defcustom tla-tools-trace-fontify-limit 4000
+  "Longest value, in characters, that the trace viewer highlights as TLA+."
+  :type 'natnum)
+
+(defface tla-tools-trace-heading
+  '((t :inherit (bold font-lock-function-name-face)))
+  "Face for the state headings in the trace viewer.")
+
+(defface tla-tools-trace-changed
+  '((t :inherit (bold font-lock-warning-face)))
+  "Face for variables whose value changed in a trace state.")
+
+
+;;;; Running the tools
+
+(defun tla-tools--jar ()
+  "Return `tla-tools-jar', or signal an error if it does not exist."
+  (if (and tla-tools-jar (file-exists-p tla-tools-jar))
+      (expand-file-name tla-tools-jar)
+    (user-error "No tla2tools.jar; customize `tla-tools-jar'")))
+
+(defun tla-tools--java-arguments (dir jvm-options class)
+  "Return the Java arguments that run CLASS for a specification in DIR.
+JVM-OPTIONS go before the class path."
+  `(,@jvm-options
+    "-cp" ,(string-join (cons (tla-tools--jar) (mapcar #'expand-file-name tla-tools-classpath))
+                        path-separator)
+    ,(concat "-DTLA-Library="
+             (string-join (mapcar #'expand-file-name (cons dir tla-tools-library-path))
+                          path-separator))
+    ,class))
+
+(defvar-local tla-tools--spec nil
+  "The specification file of an output or trace buffer.")
+
+(defvar-local tla-tools--rerun nil
+  "Function that repeats the run in an output buffer.")
+
+(defvar-local tla-tools--pending ""
+  "Output received after the last complete line.")
+
+(defun tla-tools--spec-file ()
+  "Return the specification file the current buffer is about."
+  (cond ((and (derived-mode-p 'tla-ts-mode) buffer-file-name) buffer-file-name)
+        ((and (derived-mode-p 'tla-cfg-mode) buffer-file-name)
+         (concat (file-name-sans-extension buffer-file-name) ".tla"))
+        (tla-tools--spec)
+        (t (user-error "Not in a TLA+ specification"))))
+
+(defun tla-tools--save-buffers (file)
+  "Offer to save the modified TLA+ and TLC files in the directory of FILE."
+  (let ((dir (file-name-directory file)))
+    (save-some-buffers (not compilation-ask-about-save)
+                       (lambda ()
+                         (and buffer-file-name
+                              (string-prefix-p dir buffer-file-name)
+                              (member (file-name-extension buffer-file-name)
+                                      '("tla" "cfg")))))))
+
+(defun tla-tools--output-buffer (file)
+  "Return the output buffer for the specification FILE."
+  (let ((buffer (get-buffer-create (format "*TLA+: %s*" (file-name-base file)))))
+    (with-current-buffer buffer
+      (unless (derived-mode-p 'tla-tools-output-mode)
+        (tla-tools-output-mode))
+      (setq default-directory (file-name-directory file)
+            tla-tools--spec file))
+    buffer))
+
+(defun tla-tools--reset (buffer rerun)
+  "Empty the output BUFFER for a new run that RERUN repeats."
+  (with-current-buffer buffer
+    (when-let* ((process (get-buffer-process buffer))
+                ((process-live-p process)))
+      (user-error "%s is still running; stop it first" (process-name process)))
+    (let ((inhibit-read-only t))
+      (erase-buffer))
+    (setq tla-tools--rerun rerun)
+    (tla-tools--reset-tlc)))
+
+(defun tla-tools--insert (text &optional face)
+  "Insert TEXT at the end of the buffer, with FACE.
+Windows that show the end of the buffer keep showing it."
+  (let ((inhibit-read-only t)
+        (follow (seq-filter (lambda (window) (= (window-point window) (point-max)))
+                            (get-buffer-window-list nil nil t))))
+    (save-excursion
+      (goto-char (point-max))
+      (insert (if face (propertize text 'font-lock-face face) text)))
+    (dolist (window follow)
+      (set-window-point window (point-max)))))
+
+(defun tla-tools--start (buffer title command handler on-exit)
+  "Run COMMAND for BUFFER after a TITLE line.
+HANDLER receives each chunk of complete output lines, in BUFFER.  ON-EXIT
+is called in BUFFER with the exit status once the process ends."
+  (with-current-buffer buffer
+    (tla-tools--insert (concat (if (bobp) "" "\n") title "\n") 'bold)
+    (setq tla-tools--pending "")
+    (let ((process
+           (make-process
+            :name (car (last command))
+            :buffer buffer
+            :command (cons tla-tools-java command)
+            :connection-type 'pipe
+            :noquery t
+            :filter (lambda (process string)
+                      (when (buffer-live-p (process-buffer process))
+                        (with-current-buffer (process-buffer process)
+                          (let* ((text (concat tla-tools--pending string))
+                                 (end (1+ (or (cl-position ?\n text :from-end t) -1))))
+                            (setq tla-tools--pending (substring text end))
+                            (when (> end 0)
+                              (funcall handler (substring text 0 end)))))))
+            :sentinel (lambda (process _event)
+                        (when (and (memq (process-status process) '(exit signal))
+                                   (buffer-live-p (process-buffer process)))
+                          (with-current-buffer (process-buffer process)
+                            (unless (string-empty-p tla-tools--pending)
+                              (funcall handler (concat tla-tools--pending "\n")))
+                            (setq mode-line-process nil)
+                            (funcall on-exit (if (or (eq (process-status process) 'signal)
+                                                     (process-get process 'tla-tools-stopped))
+                                                 'stopped
+                                               (process-exit-status process)))))))))
+      (setq mode-line-process '(":" (:propertize "run" face compilation-mode-line-run)))
+      process)))
+
+(defun tla-tools--insert-plain (text)
+  "Insert the tool output TEXT as it is."
+  (tla-tools--insert text))
+
+(defun tla-tools--revert (file)
+  "Revert the unmodified buffer visiting FILE, keeping point."
+  (when-let* ((buffer (find-buffer-visiting file)))
+    (with-current-buffer buffer
+      (unless (buffer-modified-p)
+        (revert-buffer t t t)))))
+
+
+;;;; Output buffer
+
+(defvar tla-tools--error-regexps
+  (let ((range '(seq (group (+ digit)) ", col" (? "umn") " " (group (+ digit))
+                     " to line " (group (+ digit)) ", col" (? "umn") " " (group (+ digit)))))
+    `(;; A trace step: "2: <Next line 5, col 9 to ... of module M>".
+      (,(rx-to-string `(seq bol (+ digit) ": " (? "Back to state: ") "<" (*? nonl)
+                            " line " ,range " of module " (group (+ (not (any " >\n")))) ">"))
+       (5 "%s.tla") (1 . 3) (2 . 4) 0)
+      ;; SANY and TLC: "line L, col C to line L, col C of module M" and the
+      ;; TLC error stack: "Line L, column C to line L, column C in M".
+      (,(rx-to-string `(seq word-boundary (any "Ll") "ine " ,range
+                            " " (or "of module" "in") " " (group (+ (any alnum "_")))))
+       (5 "%s.tla") (1 . 3) (2 . 4))
+      ;; The file the next locations without a file name belong to.
+      (,(rx bol (or "Parsing" "Translating") " file " (group "/" (+ nonl) ".tla") eol)
+       1 nil nil 0)
+      ;; SANY parse errors and PlusCal errors: "... at line L, column C".
+      (,(rx bol (or (seq "Encountered " (* nonl) " at") "Lexical error at" (seq (+ " ") (? "at")))
+            (? " ") "line " (group (+ digit)) ", column " (group (+ digit)))
+       nil 1 2)))
+  "Compilation error regexps for the output of SANY, PlusCal and TLC.")
+
+(defvar-keymap tla-tools-output-mode-map
+  :doc "Keymap for `tla-tools-output-mode'."
+  :parent compilation-mode-map
+  "g" #'tla-tools-rerun
+  "k" #'tla-tools-stop
+  "t" #'tla-tools-show-trace
+  "?" #'tla-tools-menu)
+
+(define-derived-mode tla-tools-output-mode compilation-mode "TLA+ tools"
+  "Mode for the output of SANY, the PlusCal translator and TLC.
+Locations in the output link to the source.
+
+\\{tla-tools-output-mode-map}"
+  (setq-local compilation-error-regexp-alist tla-tools--error-regexps)
+  (setq-local compilation-first-column 1)
+  (setq-local compilation-error-screen-columns nil))
+
+(defun tla-tools-rerun ()
+  "Repeat the last run in this output buffer."
+  (interactive)
+  (unless tla-tools--rerun
+    (user-error "Nothing to run again"))
+  (funcall tla-tools--rerun))
+
+(defun tla-tools-show-output ()
+  "Show the output buffer of the current specification."
+  (interactive)
+  (let ((buffer (get-buffer (format "*TLA+: %s*" (file-name-base (tla-tools--spec-file))))))
+    (unless buffer
+      (user-error "No output for this specification yet"))
+    (display-buffer buffer)))
+
+
+;;;; SANY
+
+(defun tla-tools--sany-command (file)
+  "Return the arguments that run SANY on FILE."
+  (append (tla-tools--java-arguments (file-name-directory file) nil "tla2sany.SANY")
+          (list (file-name-nondirectory file))))
+
+(defun tla-tools-parse ()
+  "Check the current specification with SANY and show its output."
+  (interactive)
+  (let* ((file (tla-tools--spec-file))
+         (buffer (tla-tools--output-buffer file)))
+    (tla-tools--save-buffers file)
+    (tla-tools--reset buffer #'tla-tools-parse)
+    (tla-tools--start
+     buffer (format "SANY: %s" (file-name-nondirectory file))
+     (tla-tools--sany-command file) #'tla-tools--insert-plain
+     (lambda (status)
+       (let* ((output (buffer-substring-no-properties (point-min) (point-max)))
+              (errors (tla-tools--sany-problems output file))
+              (count (length errors)))
+         (dolist (hint (seq-filter (lambda (p) (plist-get p :hint)) errors))
+           (tla-tools--insert (format "\n%s\n" (plist-get hint :message)) 'compilation-error))
+         (tla-tools--insert
+          (cond ((> count 0) (format "\nSANY found %d problem%s\n" count (if (> count 1) "s" "")))
+                ((eql status 0) "\nSANY found no errors\n")
+                (t (format "\nSANY failed (exit status %s)\n" status)))
+          (if (or errors (not (eql status 0))) 'compilation-error 'success))
+         (message "SANY: %s" (if (or errors (not (eql status 0))) "problems found" "no errors")))))
+    (display-buffer buffer)
+    (when-let* ((source (find-buffer-visiting file)))
+      (with-current-buffer source
+        (when (bound-and-true-p flycheck-mode)
+          (flycheck-buffer))))))
+
+(defun tla-tools--paragraph ()
+  "Return the lines after point up to the next blank line, joined.
+Blank lines right after point are skipped; point ends on the blank line."
+  (forward-line 1)
+  (while (and (not (eobp)) (looking-at-p "[ \t]*$"))
+    (forward-line 1))
+  (let (lines)
+    (while (and (not (eobp)) (not (looking-at-p "[ \t]*$")))
+      (push (string-trim-right (buffer-substring-no-properties (point) (line-end-position)))
+            lines)
+      (forward-line 1))
+    (string-join (nreverse lines) "\n")))
+
+(defun tla-tools--sany-problems (output file)
+  "Return the problems in SANY's OUTPUT for FILE, as `tla-tools--parse-sany'.
+When SANY gives no location, as when it crashes on a file without a
+module header, a problem with :hint t says what the module is missing."
+  (let ((problems (tla-tools--parse-sany output)))
+    (if-let* (((not (cl-find-if (lambda (p) (plist-get p :line)) problems)))
+              (missing (tla-tools--module-problem file)))
+        (list (list :level 'error :module (file-name-base file) :hint t
+                    :line 1 :column 1 :end-line 1 :end-column 1 :message missing))
+      problems)))
+
+(defun tla-tools--module-problem (file)
+  "Return why FILE is not a complete TLA+ module, or nil.
+SANY crashes with a NullPointerException on a file without a module
+header or end line, so this says what is missing.  An unsaved buffer
+visiting FILE is read instead of the file."
+  (let ((check (lambda ()
+                 (save-excursion
+                   (save-restriction
+                     (widen)
+                     (goto-char (point-min))
+                     (cond
+                      ((not (re-search-forward "^[ \t]*-\\{4,\\}[ \t]*MODULE\\_>" nil t))
+                       (format "No module header: start the file with \"---- MODULE %s ----\" and end it with \"====\""
+                               (file-name-base file)))
+                      ((not (re-search-forward "^[ \t]*=\\{4,\\}" nil t))
+                       "No end of module: end it with a \"====\" line")))))))
+    (if-let* ((buffer (find-buffer-visiting file)))
+        (with-current-buffer buffer (funcall check))
+      (with-temp-buffer
+        (insert-file-contents file)
+        (funcall check)))))
+
+(defun tla-tools--parse-sany (output)
+  "Return the problems SANY reports in OUTPUT, as plists.
+Each has :level (error or warning), :message, and either :file (where
+SANY was parsing), :module with a line and column range, or :import, a
+module name the problem is about.  Locations are 1-based and inclusive."
+  (with-temp-buffer
+    (insert output)
+    (goto-char (point-min))
+    (let (file root expecting (level 'error) problems)
+      (while (not (eobp))
+        (cond
+         ((looking-at "Parsing file \\(.+\\)$")
+          (setq file (match-string-no-properties 1))
+          (unless root (setq root (file-name-base file))))
+         ((looking-at "\\*\\*\\* \\(Errors\\|Warnings\\): ")
+          (setq level (if (equal (match-string 1) "Errors") 'error 'warning)))
+         ((looking-at "Was expecting \"?\\(.*?\\)\"?[ \t]*$")
+          (setq expecting (match-string-no-properties 1)))
+         ((looking-at "Encountered \"\\(.*\\)\" at line \\([0-9]+\\), column \\([0-9]+\\) and token \"\\(.*\\)\"")
+          (let ((found (match-string-no-properties 1))
+                (line (string-to-number (match-string 2)))
+                (column (string-to-number (match-string 3)))
+                (after (match-string-no-properties 4))
+                (context (tla-tools--parse-context)))
+            (push (list :level 'error :file file :line line :column column
+                        :end-line line :end-column column
+                        :message (concat "Parse error: "
+                                         (if expecting (format "expected %s, found " expecting)
+                                           "unexpected ")
+                                         (if (equal found "<EOF>") "end of file"
+                                           (format "\"%s\" after \"%s\"" found after))
+                                         (if context (concat " in " context) "")))
+                  problems)
+            (setq expecting nil)))
+         ((looking-at "Lexical error at line \\([0-9]+\\), column \\([0-9]+\\)\\.?[ \t]*\\(.*\\)")
+          (let ((line (string-to-number (match-string 1)))
+                (column (string-to-number (match-string 2))))
+            (push (list :level 'error :file file :line line :column column
+                        :end-line line :end-column column
+                        :message (concat "Lexical error: "
+                                         (string-trim (match-string-no-properties 3))))
+                  problems)))
+         ((looking-at "line \\([0-9]+\\), col \\([0-9]+\\) to line \\([0-9]+\\), col \\([0-9]+\\) of module \\([^ \n]+\\)$")
+          (let ((location (mapcar (lambda (n) (string-to-number (match-string n))) '(1 2 3 4)))
+                (module (match-string-no-properties 5)))
+            (push (list :level level :module module
+                        :line (nth 0 location) :column (nth 1 location)
+                        :end-line (nth 2 location) :end-column (nth 3 location)
+                        :message (tla-tools--paragraph))
+                  problems)))
+         ((looking-at "Unknown location$")
+          (let ((message (tla-tools--paragraph)))
+            (push (list :level 'error :message message
+                        :import (and (string-match "for module \\([^ ]+\\) imported" message)
+                                     (match-string 1 message)))
+                  problems)))
+         ((looking-at "Fatal errors while parsing TLA\\+ spec")
+          (push (list :level 'error :file file :fatal t
+                      :message (concat "SANY failed: " (tla-tools--paragraph)))
+                problems))
+         ((looking-at "Could not parse module \\([^ ]+\\) from file")
+          ;; For the module being checked, this repeats its parse error.
+          (unless (equal (match-string 1) root)
+            (push (list :level 'error :import (match-string-no-properties 1)
+                        :message (string-trim (buffer-substring-no-properties
+                                               (point) (line-end-position))))
+                  problems))))
+        (forward-line 1))
+      ;; The fatal error only says that parsing stopped, after the others.
+      (nreverse (if (cl-find-if-not (lambda (p) (plist-get p :fatal)) problems)
+                    (cl-remove-if (lambda (p) (plist-get p :fatal)) problems)
+                  problems)))))
+
+(defun tla-tools--parse-context ()
+  "Return the innermost construct in SANY's stack trace after point, or nil.
+For example \"IF THEN ELSE starting at line 2, column 6\"."
+  (save-excursion
+    (let ((bound (save-excursion
+                   (forward-line 1)
+                   (if (re-search-forward "^\\(?:Fatal errors\\|\\*\\*\\*Parse Error\\)" nil t)
+                       (match-beginning 0)
+                     (point-max)))))
+      (when (re-search-forward "^\\(.+ starting at line [0-9]+, column [0-9]+\\)\\.$" bound t)
+        (match-string-no-properties 1)))))
+
+(defun tla-tools--import-position (module)
+  "Return the start of the EXTENDS or INSTANCE reference to MODULE, or nil."
+  (when-let* ((root (ignore-errors (treesit-buffer-root-node 'tlaplus))))
+    (cl-loop for (_ . node) in (treesit-query-capture
+                                root (tla-ts-mode--query tla-ts-mode--imports-query))
+             when (equal (treesit-node-text node t) module)
+             return (treesit-node-start node))))
+
+(defun tla-tools--sany-flycheck-errors (output checker buffer)
+  "Turn SANY OUTPUT into flycheck errors for CHECKER in BUFFER."
+  (with-current-buffer buffer
+    (let* ((file buffer-file-name)
+           (module (file-name-base file))
+           (dir (file-name-directory file)))
+      (cl-loop
+       for problem in (tla-tools--sany-problems output file)
+       for message = (plist-get problem :message)
+       for other = (or (plist-get problem :module)
+                       (and (plist-get problem :file)
+                            (file-name-base (plist-get problem :file))))
+       for import = (plist-get problem :import)
+       ;; "Could not parse module M" repeats the parse error in M itself.
+       unless (equal import module)
+       collect
+       (cond
+        ;; A location in this buffer, or in a sibling module.
+        ((and other (plist-get problem :line)
+              (or (equal other module)
+                  (file-exists-p (expand-file-name (concat other ".tla") dir))))
+         (flycheck-error-new-at
+          (plist-get problem :line) (plist-get problem :column)
+          (plist-get problem :level) message
+          :end-line (plist-get problem :end-line)
+          :end-column (1+ (plist-get problem :end-column))
+          :checker checker :buffer buffer
+          :filename (if (equal other module) file
+                      (expand-file-name (concat other ".tla") dir))))
+        ;; About an imported module: show it at the import.
+        ((and import (tla-tools--import-position import))
+         (let ((start (tla-tools--import-position import)))
+           (flycheck-error-new-at
+            (line-number-at-pos start) (save-excursion (goto-char start) (1+ (current-column)))
+            (plist-get problem :level) message
+            :end-column (save-excursion (goto-char start) (+ 1 (current-column) (length import)))
+            :checker checker :buffer buffer :filename file)))
+        (t
+         (flycheck-error-new-at
+          1 nil (plist-get problem :level)
+          (if (and other (not (equal other module)))
+              (format "In module %s: %s" other message)
+            message)
+          :checker checker :buffer buffer :filename file)))))))
+
+(with-eval-after-load 'flycheck
+  (flycheck-define-command-checker 'tla-sany
+    "Check TLA+ syntax, semantics and levels with SANY from tla2tools.jar.
+See `tla-tools-jar'."
+    :command '("java"
+               (eval (tla-tools--java-arguments
+                      (file-name-directory buffer-file-name) nil "tla2sany.SANY"))
+               source)
+    :error-parser #'tla-tools--sany-flycheck-errors
+    :modes '(tla-ts-mode)
+    :predicate (lambda () (and buffer-file-name tla-tools-jar (file-exists-p tla-tools-jar))))
+  (add-to-list 'flycheck-checkers 'tla-sany))
+
+
+;;;; PlusCal
+
+(defun tla-tools--pcal-options (args)
+  "Return the PlusCal translator options in the menu ARGS."
+  `("-nocfg"
+    ,@(when-let* ((fairness (transient-arg-value "--fairness=" args)))
+        (list (concat "-" fairness)))
+    ,@(when (member "--termination" args) '("-termination"))
+    ,@(when (member "--label" args) '("-label"))))
+
+(defun tla-tools--has-algorithm-p (file)
+  "Return non-nil if FILE has a PlusCal algorithm."
+  (with-temp-buffer
+    (insert-file-contents file)
+    (re-search-forward "--\\(?:fair[ \t\n]+\\)?algorithm\\_>" nil t)))
+
+(defun tla-tools--translate (file args buffer on-success)
+  "Translate the PlusCal in FILE with ARGS, in BUFFER, then call ON-SUCCESS.
+The translator's backup of the file is deleted unless it existed before."
+  (let* ((backup (concat (file-name-sans-extension file) ".old"))
+         (had-backup (file-exists-p backup)))
+    (tla-tools--start
+     buffer (format "Translating file %s" file)
+     (append (tla-tools--java-arguments (file-name-directory file) nil "pcal.trans")
+             (tla-tools--pcal-options args)
+             (list (file-name-nondirectory file)))
+     #'tla-tools--insert-plain
+     (lambda (status)
+       (when (and (not had-backup) (file-exists-p backup))
+         (delete-file backup))
+       (cond ((eql status 0)
+              (tla-tools--revert file)
+              (funcall on-success))
+             (t
+              (tla-tools--insert "\nPlusCal translation failed\n" 'compilation-error)
+              (display-buffer buffer)
+              (message "PlusCal translation failed")))))))
+
+(defun tla-tools-translate (&optional args)
+  "Translate the PlusCal algorithm of the current specification.
+ARGS are the arguments of `tla-tools-menu'."
+  (interactive (list (transient-args 'tla-tools-menu)))
+  (let* ((file (tla-tools--spec-file))
+         (buffer (tla-tools--output-buffer file)))
+    (tla-tools--save-buffers file)
+    (tla-tools--reset buffer (lambda () (tla-tools-translate args)))
+    (tla-tools--translate file args buffer
+                          (lambda ()
+                            (tla-tools--insert "\nPlusCal translation done\n" 'success)
+                            (message "PlusCal translation done")))))
+
+
+;;;; TLC
+
+(cl-defstruct (tla-tools-state (:constructor tla-tools-state-create))
+  "A state of a TLC error trace."
+  number action location vars back-to)
+
+(cl-defstruct (tla-tools-trace (:constructor tla-tools-trace-create))
+  "A TLC error trace: the ERROR message and the STATES leading to it."
+  error states)
+
+(defvar-local tla-tools--stack nil
+  "The TLC messages being read, innermost first, as (CODE CLASS TEXT).")
+
+(defvar-local tla-tools--traces nil
+  "The error traces of the TLC run, latest first.")
+
+(defvar-local tla-tools--errors nil
+  "The error messages of the TLC run, latest first.")
+
+(defvar-local tla-tools--stats nil
+  "The latest TLC statistics, as a plist.")
+
+(defvar-local tla-tools--success nil
+  "Non-nil once TLC reports that it found no error.")
+
+(defvar tla-tools--running nil
+  "The output buffers whose TLC is running.")
+
+(defvar tla-tools--mode-line ""
+  "The TLC runs, for `global-mode-string'.")
+(put 'tla-tools--mode-line 'risky-local-variable t)
+
+(defun tla-tools--reset-tlc ()
+  "Forget the results of the previous TLC run in this buffer."
+  (setq tla-tools--stack nil tla-tools--traces nil tla-tools--errors nil
+        tla-tools--stats nil tla-tools--success nil))
+
+(defun tla-tools--update-mode-line ()
+  "Show the running TLC checks in the mode line."
+  (setq tla-tools--running (seq-filter #'buffer-live-p tla-tools--running))
+  (setq tla-tools--mode-line
+        (mapconcat (lambda (buffer)
+                     (let ((distinct (plist-get (buffer-local-value 'tla-tools--stats buffer)
+                                                :distinct)))
+                       (propertize (format " TLC:%s %s"
+                                           (file-name-base (buffer-local-value 'tla-tools--spec buffer))
+                                           (if distinct (format "%s states" distinct) "starting"))
+                                   'face 'compilation-mode-line-run)))
+                   tla-tools--running ""))
+  (unless (memq 'tla-tools--mode-line global-mode-string)
+    (setq global-mode-string (append global-mode-string '(tla-tools--mode-line))))
+  (force-mode-line-update t))
+
+(defconst tla-tools--marker-regexp
+  (rx "@!@!@" (or (seq "STARTMSG " (group (+ digit)) ":" (group (+ digit)))
+                  (seq "ENDMSG " (+ digit)))
+      " @!@!@" (? "\n"))
+  "Regexp for the start and end markers of TLC tool-mode messages.")
+
+(defun tla-tools--insert-tlc (text)
+  "Insert TLC tool-mode output TEXT, reading the messages in it.
+Messages nest, and markers can start mid-line."
+  (let ((start 0))
+    (while (string-match tla-tools--marker-regexp text start)
+      (let ((before (substring text start (match-beginning 0)))
+            (code (and (match-beginning 1) (string-to-number (match-string 1 text))))
+            (class (and (match-beginning 2) (string-to-number (match-string 2 text)))))
+        (setq start (match-end 0))
+        (tla-tools--tlc-text before)
+        (if code
+            (push (list code class "") tla-tools--stack)
+          (when-let* ((message (pop tla-tools--stack)))
+            (if tla-tools--stack
+                (tla-tools--tlc-text (nth 2 message))
+              (apply #'tla-tools--tlc-message message))))))
+    (tla-tools--tlc-text (substring text start))))
+
+(defun tla-tools--tlc-text (text)
+  "Add TEXT to the message being read, or insert it outside messages."
+  (unless (string-empty-p text)
+    (if tla-tools--stack
+        (setf (nth 2 (car tla-tools--stack)) (concat (nth 2 (car tla-tools--stack)) text))
+      (tla-tools--insert text))))
+
+(defun tla-tools--parse-number (string)
+  "Return the number in STRING, which may have thousands separators."
+  (string-to-number (string-replace "," "" string)))
+
+(defun tla-tools--tlc-message (code class text)
+  "Handle the TLC message CODE of CLASS with TEXT."
+  (pcase code
+    ((or 2121 2264)                     ; The behavior up to this point is:
+     (push (tla-tools-trace-create :error (car tla-tools--errors)) tla-tools--traces))
+    ((or 2217 2122)                     ; A state, or the state a lasso returns to.
+     (when-let* ((state (tla-tools--parse-state text (= code 2122))))
+       (unless tla-tools--traces
+         (push (tla-tools-trace-create) tla-tools--traces))
+       (setf (tla-tools-trace-states (car tla-tools--traces))
+             (append (tla-tools-trace-states (car tla-tools--traces)) (list state)))))
+    ((or 2199 2200)                     ; Statistics, final and in progress.
+     (when (string-match "\\([0-9,]+\\) states generated.*?\\([0-9,]+\\) distinct states found.*?\\([0-9,]+\\) states left" text)
+       (setq tla-tools--stats
+             (plist-put (plist-put (plist-put tla-tools--stats
+                                              :generated (match-string 1 text))
+                                   :distinct (match-string 2 text))
+                        :left (match-string 3 text)))
+       (tla-tools--update-mode-line)))
+    (2194                               ; The depth of the complete state graph.
+     (when (string-match "is \\([0-9,]+\\)" text)
+       (setq tla-tools--stats (plist-put tla-tools--stats :depth (match-string 1 text)))))
+    (2186                               ; Finished in TIME at ...
+     (when (string-match "Finished in \\([^ ]+\\)" text)
+       (setq tla-tools--stats (plist-put tla-tools--stats :time (match-string 1 text)))))
+    (2193 (setq tla-tools--success t)))
+  (when (and (= class 1) (not (memq code '(2121 2264))))
+    (push (string-trim text) tla-tools--errors))
+  (let ((text (if (string-suffix-p "\n" text) text (concat text "\n"))))
+    (pcase class
+      (1 (tla-tools--insert text 'compilation-error))
+      (3 (tla-tools--insert text 'compilation-warning))
+      (_ (tla-tools--insert text)))))
+
+(defun tla-tools--parse-state (text back-to)
+  "Parse the TLC state message TEXT; BACK-TO if it closes a lasso."
+  (when (string-match
+         (rx bos (group (+ digit)) ": " (? "Back to state: ") "<" (group (*? nonl))
+             (? " line " (group (+ digit)) ", col " (group (+ digit))
+                " to line " (group (+ digit)) ", col " (group (+ digit))
+                " of module " (group (+ (not (any " >\n")))))
+             ">" (* nonl) (? "\n"))
+         text)
+    (tla-tools-state-create
+     :number (string-to-number (match-string 1 text))
+     :action (match-string 2 text)
+     :location (when (match-beginning 3)
+                 (cons (match-string 7 text)
+                       (mapcar (lambda (n) (string-to-number (match-string n text)))
+                               '(3 4 5 6))))
+     :back-to back-to
+     :vars (tla-tools--parse-vars (string-trim-right (substring text (match-end 0)))))))
+
+(defun tla-tools--parse-vars (text)
+  "Parse the variables of a TLC state TEXT into (NAME . VALUE) pairs.
+A single variable is \"x = 1\"; several are \"/\\ x = 1\" lines."
+  (unless (string-empty-p text)
+    (let ((conjunction (string-prefix-p "/\\ " text)))
+      (delq nil
+            (mapcar (lambda (chunk)
+                      (when (string-match "\\`\\([^ \n]+\\) = \\(\\(?:.\\|\n\\)*\\)\\'" chunk)
+                        (cons (match-string 1 chunk)
+                              ;; Continuation lines are indented for the "/\ " prefix.
+                              (if conjunction
+                                  (replace-regexp-in-string "\n   " "\n" (match-string 2 chunk))
+                                (match-string 2 chunk)))))
+                    (if conjunction
+                        (split-string (substring text 3) "\n/\\\\ ")
+                      (list text)))))))
+
+(defun tla-tools--tlc-arguments (args config file metadir)
+  "Return the TLC arguments for the menu ARGS, CONFIG, FILE and METADIR."
+  `("-tool" "-metadir" ,metadir "-config" ,config
+    ,@(when-let* ((workers (transient-arg-value "--workers=" args)))
+        (list "-workers" workers))
+    ,@(when (member "--no-deadlock" args) '("-deadlock"))
+    ,@(when (member "--continue" args) '("-continue"))
+    ,@(when (member "--simulate" args) '("-simulate"))
+    ,@(when-let* ((depth (transient-arg-value "--depth=" args)))
+        (list "-depth" depth))
+    ,@(when-let* ((extra (transient-arg-value "--tlc-args=" args)))
+        (split-string-and-unquote extra))
+    ,(file-name-nondirectory file)))
+
+(defun tla-tools--config-file (file args)
+  "Return the TLC configuration for FILE from ARGS, or the FILE's own."
+  (let ((dir (file-name-directory file))
+        (config (transient-arg-value "--config=" args)))
+    (cond (config (expand-file-name config dir))
+          ((file-exists-p (concat (file-name-sans-extension file) ".cfg"))
+           (concat (file-name-sans-extension file) ".cfg")))))
+
+(defun tla-tools--tlc-summary (status)
+  "Return a summary of the TLC run that ended with STATUS."
+  (let* ((stats tla-tools--stats)
+         (numbers (string-join
+                   (delq nil (list (when-let* ((d (plist-get stats :distinct)))
+                                     (format "%s distinct states" d))
+                                   (when-let* ((d (plist-get stats :depth)))
+                                     (format "depth %s" d))
+                                   (plist-get stats :time)))
+                   ", ")))
+    (concat (cond ((eq status 'stopped) "Stopped")
+                  (tla-tools--errors
+                   (truncate-string-to-width
+                    (string-join (split-string
+                                  (replace-regexp-in-string
+                                   "This was probably caused by an error in the spec or model\\.\\|See the User Output or TLC Console for clues to what happened\\."
+                                   "" (car (last tla-tools--errors)))
+                                  "\n" t "[ \t]+")
+                                 " ")
+                    160 nil nil "…"))
+                  (tla-tools--success "No error found")
+                  ((eql status 0) "Finished")
+                  (t (format "TLC exited with status %s" status)))
+            (if (string-empty-p numbers) "" (concat " (" numbers ")")))))
+
+(defun tla-tools--run-tlc (file args config buffer)
+  "Run TLC on FILE with ARGS and CONFIG, in BUFFER."
+  (let ((metadir (make-temp-file "tlc-" t)))
+    (tla-tools--start
+     buffer (format "Checking file %s with %s" file (file-relative-name config (file-name-directory file)))
+     (append (tla-tools--java-arguments (file-name-directory file)
+                                        tla-tools-tlc-java-options "tlc2.TLC")
+             (tla-tools--tlc-arguments args config file metadir))
+     #'tla-tools--insert-tlc
+     (lambda (status)
+       (delete-directory metadir t)
+       (setq tla-tools--running (delq (current-buffer) tla-tools--running))
+       (tla-tools--update-mode-line)
+       (let ((summary (tla-tools--tlc-summary status))
+             (failed (or tla-tools--errors (not (memq status '(0 stopped))))))
+         (tla-tools--insert (format "\nTLC: %s\n" summary)
+                            (if failed 'compilation-error 'success))
+         (message "TLC %s: %s" (file-name-base file) summary)
+         (cond ((and tla-tools--traces tla-tools-show-trace)
+                (tla-tools-show-trace))
+               (failed (display-buffer (current-buffer)))))))
+    (push buffer tla-tools--running)
+    (tla-tools--update-mode-line)))
+
+(defun tla-tools-check (&optional args)
+  "Check the model of the current specification with TLC.
+ARGS are the arguments of `tla-tools-menu'.  With --translate, the
+PlusCal algorithm, if there is one, is translated first."
+  (interactive (list (transient-args 'tla-tools-menu)))
+  (let* ((file (tla-tools--spec-file))
+         (config (tla-tools--config-file file args))
+         (buffer (tla-tools--output-buffer file)))
+    (tla-tools--save-buffers file)
+    (unless config
+      (if (y-or-n-p (format "No %s.cfg; create one? " (file-name-base file)))
+          (tla-tools-new-config)
+        (user-error "TLC needs a configuration file")))
+    (when config
+      (tla-tools--reset buffer (lambda () (tla-tools-check args)))
+      (display-buffer buffer)
+      (if (and (member "--translate" args) (tla-tools--has-algorithm-p file))
+          (tla-tools--translate file args buffer
+                                (lambda () (tla-tools--run-tlc file args config buffer)))
+        (tla-tools--run-tlc file args config buffer)))))
+
+(defun tla-tools-stop ()
+  "Stop the tool running for the current specification."
+  (interactive)
+  (let* ((buffer (get-buffer (format "*TLA+: %s*" (file-name-base (tla-tools--spec-file)))))
+         (process (and buffer (get-buffer-process buffer))))
+    (unless (and process (process-live-p process))
+      (user-error "Nothing is running"))
+    (process-put process 'tla-tools-stopped t)
+    (interrupt-process process)
+    (run-at-time 3 nil (lambda ()
+                         (when (process-live-p process)
+                           (kill-process process))))))
+
+(defun tla-tools--running-p ()
+  "Return non-nil if a tool runs for the current specification."
+  (when-let* ((file (ignore-errors (tla-tools--spec-file)))
+              (buffer (get-buffer (format "*TLA+: %s*" (file-name-base file))))
+              (process (get-buffer-process buffer)))
+    (process-live-p process)))
+
+
+;;;; Trace viewer
+
+(defvar-local tla-tools--trace-index 0
+  "The index of the trace shown in a trace buffer.")
+
+(defvar-local tla-tools--trace-changed-only nil
+  "Non-nil if the trace buffer hides the variables a state did not change.")
+
+(defun tla-tools--fontify-value (value)
+  "Return VALUE highlighted as a TLA+ expression, unless it is too long."
+  (if (> (length value) tla-tools-trace-fontify-limit)
+      value
+    (with-current-buffer (get-buffer-create " *tla-tools-fontify*")
+      (unless (derived-mode-p 'tla-ts-mode)
+        (delay-mode-hooks (tla-ts-mode))
+        ;; `font-lock-mode' refuses to start in hidden buffers, so set up
+        ;; its defaults and fontify by hand.
+        (font-lock-set-defaults))
+      (erase-buffer)
+      (insert "---- MODULE V ----\nV == ")
+      (let ((start (point)))
+        (insert value "\n====\n")
+        (font-lock-fontify-region (point-min) (point-max))
+        (let ((string (buffer-substring start (+ start (length value))))
+              (pos 0))
+          (while (< pos (length string))
+            (let ((next (or (next-single-property-change pos 'face string) (length string))))
+              (when-let* ((face (get-text-property pos 'face string)))
+                (put-text-property pos next 'font-lock-face face string))
+              (setq pos next)))
+          (remove-text-properties 0 (length string) '(face nil) string)
+          string)))))
+
+(defun tla-tools--location-file (location)
+  "Return the file of the trace LOCATION, (MODULE LINE COLUMN ...)."
+  (expand-file-name (concat (car location) ".tla") (file-name-directory tla-tools--spec)))
+
+(defun tla-tools--trace-heading (state)
+  "Return the heading line of the trace STATE."
+  (let ((location (tla-tools-state-location state)))
+    (concat (propertize (format "%s %d" (if (tla-tools-state-back-to state) "Back to state" "State")
+                                (tla-tools-state-number state))
+                        'font-lock-face 'tla-tools-trace-heading)
+            (propertize (concat "  " (tla-tools-state-action state))
+                        'font-lock-face 'font-lock-function-name-face)
+            (if location
+                (propertize (format "  %s.tla:%d" (car location) (nth 1 location))
+                            'font-lock-face 'shadow)
+              ""))))
+
+(defun tla-tools--render-trace ()
+  "Draw the trace `tla-tools--trace-index' in the current trace buffer."
+  (let* ((traces (reverse (buffer-local-value
+                           'tla-tools--traces (tla-tools--output-buffer tla-tools--spec))))
+         (trace (nth tla-tools--trace-index traces))
+         (inhibit-read-only t)
+         previous)
+    (erase-buffer)
+    (when-let* ((error (tla-tools-trace-error trace)))
+      (insert (propertize error 'font-lock-face 'compilation-error) "\n"))
+    (insert (propertize (format "%s%d states%s\n\n"
+                                (if (cdr traces)
+                                    (format "Trace %d of %d, " (1+ tla-tools--trace-index)
+                                            (length traces))
+                                  "")
+                                (length (tla-tools-trace-states trace))
+                                (if tla-tools--trace-changed-only ", changed variables only" ""))
+                        'font-lock-face 'shadow))
+    (dolist (state (tla-tools-trace-states trace))
+      (let ((start (point)))
+        (insert (tla-tools--trace-heading state) "\n")
+        (pcase-dolist (`(,name . ,value) (tla-tools-state-vars state))
+          (let ((changed (and previous
+                              (not (equal value (cdr (assoc name previous)))))))
+            (when (or changed (not previous) (not tla-tools--trace-changed-only))
+              (let ((line-start (point)))
+                (insert (if changed "  * " "    ")
+                        (propertize name 'font-lock-face
+                                    (if changed 'tla-tools-trace-changed
+                                      'font-lock-variable-name-face))
+                        " = "
+                        (replace-regexp-in-string
+                         "\n" (concat "\n" (make-string (+ 7 (length name)) ?\s))
+                         (tla-tools--fontify-value value))
+                        "\n")
+                (put-text-property line-start (point) 'tla-tools-var (cons name value))))))
+        (insert "\n")
+        (put-text-property start (point) 'tla-tools-state state)
+        (unless (tla-tools-state-back-to state)
+          (setq previous (tla-tools-state-vars state)))))
+    (goto-char (point-min))))
+
+(defvar-keymap tla-tools-trace-mode-map
+  :doc "Keymap for `tla-tools-trace-mode'."
+  :parent special-mode-map
+  "n" #'tla-tools-trace-next
+  "p" #'tla-tools-trace-previous
+  "]" #'tla-tools-trace-next-trace
+  "[" #'tla-tools-trace-previous-trace
+  "RET" #'tla-tools-trace-visit
+  "o" #'tla-tools-trace-display
+  "TAB" #'tla-tools-trace-toggle
+  "c" #'tla-tools-trace-toggle-changed
+  "w" #'tla-tools-trace-copy-value
+  "g" #'tla-tools-trace-refresh
+  "?" #'tla-tools-trace-menu
+  "h" #'tla-tools-trace-menu)
+
+(define-derived-mode tla-tools-trace-mode special-mode "TLC trace"
+  "Mode for a TLC error trace.
+Each state lists the variables, marking with * those the step changed.
+
+\\{tla-tools-trace-mode-map}"
+  (setq-local outline-regexp "\\(?:State\\|Back to state\\) [0-9]+")
+  (setq-local outline-level (lambda () 1))
+  (outline-minor-mode 1)
+  (setq truncate-lines t))
+
+(defun tla-tools-show-trace ()
+  "Show the latest TLC error trace of the current specification."
+  (interactive)
+  (let* ((file (tla-tools--spec-file))
+         (output (get-buffer (format "*TLA+: %s*" (file-name-base file)))))
+    (unless (and output (buffer-local-value 'tla-tools--traces output))
+      (user-error "No error trace for %s" (file-name-base file)))
+    (let ((buffer (get-buffer-create (format "*TLC trace: %s*" (file-name-base file)))))
+      (with-current-buffer buffer
+        (tla-tools-trace-mode)
+        (setq tla-tools--spec file
+              default-directory (file-name-directory file)
+              tla-tools--trace-index 0)
+        (tla-tools--render-trace))
+      (display-buffer buffer))))
+
+(defun tla-tools-trace-refresh ()
+  "Draw the trace again, keeping the current state in view."
+  (interactive)
+  (let ((state (tla-tools--trace-state-at-point)))
+    (tla-tools--render-trace)
+    (when state
+      (tla-tools--trace-goto (tla-tools-state-number state)
+                             (tla-tools-state-back-to state)))))
+
+(defun tla-tools--trace-state-at-point ()
+  "Return the trace state at point."
+  (or (get-text-property (point) 'tla-tools-state)
+      (user-error "No state here")))
+
+(defun tla-tools--trace-goto (number back-to)
+  "Move to the heading of state NUMBER, or of the lasso if BACK-TO."
+  (goto-char (point-min))
+  (let (found)
+    (while (and (not found) (outline-next-heading))
+      (let ((state (get-text-property (point) 'tla-tools-state)))
+        (setq found (and state (= (tla-tools-state-number state) number)
+                         (eq (tla-tools-state-back-to state) back-to)))))))
+
+(defun tla-tools-trace-next (n)
+  "Move to the next N states."
+  (interactive "p")
+  (outline-next-heading)
+  (when (> n 1) (outline-forward-same-level (1- n))))
+
+(defun tla-tools-trace-previous (n)
+  "Move to the previous N states."
+  (interactive "p")
+  (if (outline-on-heading-p) (outline-previous-heading) (outline-back-to-heading))
+  (when (> n 1) (outline-backward-same-level (1- n))))
+
+(defun tla-tools--trace-switch (delta)
+  "Show the trace DELTA traces away from the current one."
+  (let* ((count (length (buffer-local-value
+                         'tla-tools--traces (tla-tools--output-buffer tla-tools--spec))))
+         (index (+ tla-tools--trace-index delta)))
+    (unless (< -1 index count)
+      (user-error "No %s trace" (if (> delta 0) "next" "previous")))
+    (setq tla-tools--trace-index index)
+    (tla-tools--render-trace)))
+
+(defun tla-tools-trace-next-trace ()
+  "Show the next error trace of the run."
+  (interactive)
+  (tla-tools--trace-switch 1))
+
+(defun tla-tools-trace-previous-trace ()
+  "Show the previous error trace of the run."
+  (interactive)
+  (tla-tools--trace-switch -1))
+
+(defun tla-tools--trace-show-location (select)
+  "Show the source of the action of the state at point; SELECT its window."
+  (let* ((state (tla-tools--trace-state-at-point))
+         (location (or (tla-tools-state-location state)
+                       (user-error "%s has no source location" (tla-tools-state-action state))))
+         (buffer (find-file-noselect (tla-tools--location-file location)))
+         (window (display-buffer buffer '(nil (inhibit-same-window . t)))))
+    (with-selected-window window
+      (pcase-let ((`(,_ ,line ,column ,end-line ,end-column) location))
+        (let ((start (progn (goto-char (point-min)) (forward-line (1- line))
+                            (forward-char (1- column)) (point)))
+              (end (progn (goto-char (point-min)) (forward-line (1- end-line))
+                          (forward-char end-column) (point))))
+          (goto-char start)
+          (pulse-momentary-highlight-region start end))))
+    (when select (select-window window))))
+
+(defun tla-tools-trace-visit ()
+  "Go to the source of the action of the state at point."
+  (interactive)
+  (tla-tools--trace-show-location t))
+
+(defun tla-tools-trace-display ()
+  "Show the source of the action of the state at point in another window."
+  (interactive)
+  (tla-tools--trace-show-location nil))
+
+(defun tla-tools-trace-toggle ()
+  "Fold or unfold the variables of the state at point."
+  (interactive)
+  (save-excursion
+    (outline-back-to-heading)
+    (if (outline-invisible-p (line-end-position))
+        (outline-show-entry)
+      (outline-hide-entry))))
+
+(defun tla-tools-trace-toggle-changed ()
+  "Toggle showing only the variables each state changed."
+  (interactive)
+  (setq tla-tools--trace-changed-only (not tla-tools--trace-changed-only))
+  (tla-tools-trace-refresh))
+
+(defun tla-tools-trace-copy-value ()
+  "Copy the value of the variable at point."
+  (interactive)
+  (let ((var (or (get-text-property (point) 'tla-tools-var)
+                 (user-error "No variable here"))))
+    (kill-new (cdr var))
+    (message "Copied the value of %s" (car var))))
+
+(transient-define-prefix tla-tools-trace-menu ()
+  "Commands for a TLC error trace."
+  [["Move"
+    ("n" "Next state" tla-tools-trace-next :transient t)
+    ("p" "Previous state" tla-tools-trace-previous :transient t)
+    ("]" "Next trace" tla-tools-trace-next-trace :transient t)
+    ("[" "Previous trace" tla-tools-trace-previous-trace :transient t)]
+   ["Show"
+    ("RET" "Visit action" tla-tools-trace-visit)
+    ("o" "Display action" tla-tools-trace-display :transient t)
+    ("TAB" "Fold state" tla-tools-trace-toggle :transient t)
+    ("c" "Changed variables only" tla-tools-trace-toggle-changed :transient t)]
+   ["Other"
+    ("w" "Copy value" tla-tools-trace-copy-value)
+    ("O" "TLC output" tla-tools-show-output)
+    ("q" "Quit trace" quit-window)]])
+
+
+;;;; TLC configuration files
+
+(defconst tla-cfg-keywords
+  '("CONSTANT" "CONSTANTS" "INIT" "NEXT" "SPECIFICATION" "INVARIANT" "INVARIANTS"
+    "PROPERTY" "PROPERTIES" "CONSTRAINT" "CONSTRAINTS" "ACTION_CONSTRAINT"
+    "ACTION_CONSTRAINTS" "SYMMETRY" "VIEW" "CHECK_DEADLOCK" "POSTCONDITION" "ALIAS")
+  "The keywords of TLC configuration files.")
+
+(defvar tla-cfg-mode-font-lock-keywords
+  `((,(regexp-opt tla-cfg-keywords 'words) . font-lock-keyword-face)
+    (,(regexp-opt '("TRUE" "FALSE") 'words) . font-lock-constant-face)
+    ("^[ \t]*\\(?:CONSTANTS?[ \t]+\\)?\\([[:alpha:]_][[:alnum:]_]*\\)[ \t]*\\(?:=\\|<-\\)"
+     1 font-lock-variable-name-face))
+  "Font lock keywords for `tla-cfg-mode'.")
+
+;;;###autoload
+(define-derived-mode tla-cfg-mode prog-mode "TLC-Config"
+  "Major mode for TLC configuration files."
+  :syntax-table tla-ts-mode--syntax-table
+  (setq-local syntax-propertize-function #'tla-ts-mode--syntax-propertize)
+  (setq-local comment-start "\\* ")
+  (setq-local comment-start-skip "\\\\\\*+[ \t]*\\|(\\*+[ \t]*")
+  (setq-local font-lock-defaults '(tla-cfg-mode-font-lock-keywords))
+  (tla-tools-mode 1))
+
+(defun tla-tools--config-text (file)
+  "Return a TLC configuration for the specification in FILE."
+  (with-temp-buffer
+    (insert-file-contents file)
+    (delay-mode-hooks (tla-ts-mode))
+    (let* ((definitions (tla-ts-mode--definitions (treesit-buffer-root-node 'tlaplus) t))
+           (names (lambda (kind) (cl-loop for (name k) in definitions
+                                          when (eq k kind) collect name)))
+           (operators (funcall names 'operator))
+           (constants (funcall names 'constant))
+           (invariants (seq-filter (lambda (name)
+                                     (string-match-p "\\`\\(?:TypeOK\\|TypeInv\\|Inv\\)\\|Invariant\\'"
+                                                     name))
+                                   operators)))
+      (concat
+       (format "\\* TLC configuration for %s\n\n" (file-name-nondirectory file))
+       (if constants
+           (concat "CONSTANTS\n"
+                   (mapconcat (lambda (name) (format "    %s = \n" name)) constants "")
+                   "\n")
+         "")
+       (cond ((member "Spec" operators) "SPECIFICATION Spec\n")
+             (t (format "INIT %s\nNEXT %s\n"
+                        (if (member "Init" operators) "Init" "")
+                        (if (member "Next" operators) "Next" ""))))
+       (mapconcat (lambda (name) (format "INVARIANT %s\n" name)) invariants "")
+       (if (member "Termination" operators) "\\* PROPERTY Termination\n" "")
+       "\\* CHECK_DEADLOCK FALSE\n"))))
+
+(defun tla-tools-new-config ()
+  "Create the TLC configuration for the current specification.
+It names Spec, or Init and Next, the constants, and the operators that
+look like invariants.  Fill in the constant values before checking."
+  (interactive)
+  (let* ((file (tla-tools--spec-file))
+         (config (concat (file-name-sans-extension file) ".cfg"))
+         (create (or (not (file-exists-p config))
+                     (y-or-n-p (format "Replace %s? " (file-name-nondirectory config))))))
+    (when create
+      (tla-tools--save-buffers file))
+    (pop-to-buffer (find-file-noselect config))
+    (when create
+      (erase-buffer)
+      (insert (tla-tools--config-text file))
+      (goto-char (point-min))
+      (if (re-search-forward "^    [^ ]+ = $" nil t)
+          (message "Fill in the constant values, then save")
+        (goto-char (point-min))))))
+
+
+;;;; Menu
+
+(defun tla-tools--read-config (prompt _initial-input _history)
+  "Read a TLC configuration file with PROMPT, relative to the specification."
+  (let ((dir (file-name-directory (tla-tools--spec-file))))
+    (file-relative-name
+     (read-file-name prompt dir nil t nil
+                     (lambda (name) (or (file-directory-p name) (string-suffix-p ".cfg" name))))
+     dir)))
+
+(defun tla-tools--menu-description ()
+  "Return the heading of `tla-tools-menu'."
+  (let ((file (ignore-errors (tla-tools--spec-file))))
+    (concat (propertize "TLA+ " 'face 'transient-heading)
+            (if file (propertize (file-name-nondirectory file) 'face 'transient-value) "")
+            (if (tla-tools--running-p) (propertize "  running" 'face 'compilation-mode-line-run) ""))))
+
+;;;###autoload (autoload 'tla-tools-menu "tla-tools" nil t)
+(transient-define-prefix tla-tools-menu ()
+  "Run SANY, the PlusCal translator or TLC on the current specification."
+  :value (lambda () tla-tools-default-arguments)
+  [:description tla-tools--menu-description
+   ["TLC"
+    ("-c" "Config file" "--config=" :reader tla-tools--read-config :unsavable t)
+    ("-w" "Workers" "--workers=" :prompt "Workers (a number, or auto): ")
+    ("-d" "No deadlock check" "--no-deadlock")
+    ("-k" "Continue after violations" "--continue")
+    ("-s" "Simulate" "--simulate")
+    ("-D" "Simulation depth" "--depth=" :reader transient-read-number-N+)
+    ("-x" "Extra TLC arguments" "--tlc-args=")]
+   ["PlusCal"
+    ("-t" "Translate before checking" "--translate")
+    ("-f" "Fairness" "--fairness=" :choices ("wf" "sf" "wfNext" "nof"))
+    ("-T" "Termination" "--termination")
+    ("-l" "Add missing labels" "--label")]]
+  [["Model"
+    ("c" "Check" tla-tools-check)
+    ("k" "Stop" tla-tools-stop :inapt-if-not tla-tools--running-p)
+    ("n" "New config file" tla-tools-new-config)]
+   ["Specification"
+    ("p" "Parse with SANY" tla-tools-parse)
+    ("t" "Translate PlusCal" tla-tools-translate)]
+   ["Results"
+    ("o" "Output" tla-tools-show-output)
+    ("e" "Error trace" tla-tools-show-trace)]])
+
+
+;;;; Minor mode
+
+(defvar-keymap tla-tools-mode-map
+  :doc "Keymap for `tla-tools-mode'."
+  "C-c C-c" #'tla-tools-menu)
+
+;;;###autoload
+(define-minor-mode tla-tools-mode
+  "Minor mode to run the TLA+ tools from a specification or TLC config.
+\\<tla-tools-mode-map>\\[tla-tools-menu] opens `tla-tools-menu'.  With
+`tla-tools-flycheck', specifications are checked with SANY."
+  :keymap tla-tools-mode-map
+  (when (and tla-tools-mode tla-tools-flycheck (derived-mode-p 'tla-ts-mode)
+             (require 'flycheck nil t))
+    (setq-local flycheck-tla-sany-executable tla-tools-java)
+    (setq-local flycheck-check-syntax-automatically tla-tools-flycheck-check-on)
+    (flycheck-mode 1)))
+
+(provide 'tla-tools)
+;;; tla-tools.el ends here

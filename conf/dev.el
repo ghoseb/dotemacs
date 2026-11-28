@@ -418,6 +418,20 @@
   :mode "\\.tla\\'")
 
 
+(use-package tla-tools
+  :straight nil
+  :load-path "conf"
+  :hook (tla-ts-mode . tla-tools-mode)
+  :commands (tla-cfg-mode tla-tools-menu)
+  :init
+  (defun bg/tla-cfg-file-p ()
+    "Return non-nil in a TLC config: a .cfg file next to a .tla file of its name."
+    (and buffer-file-name
+         (string-suffix-p ".cfg" buffer-file-name)
+         (file-exists-p (concat (file-name-sans-extension buffer-file-name) ".tla"))))
+  (add-to-list 'magic-mode-alist '(bg/tla-cfg-file-p . tla-cfg-mode)))
+
+
 (use-package dockerfile-ts-mode
   :straight (:type built-in)
   :hook (dockerfile-ts-mode . bg/dockerfile-ts-mode-embed-bash)
