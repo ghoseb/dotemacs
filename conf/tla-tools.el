@@ -1852,7 +1852,10 @@ name, which must start with the specification's."
     ("n" "New config file" tla-tools-new-config)]
    ["Specification"
     ("p" "Parse with SANY" tla-tools-parse)
-    ("t" "Translate PlusCal" tla-tools-translate)]
+    ("t" "Translate PlusCal" tla-tools-translate)
+    ("=" tla-ts-mode-reindent
+     :description (lambda () (if (use-region-p) "Reindent region" "Reindent buffer"))
+     :if (lambda () (derived-mode-p 'tla-ts-mode)))]
    ["Results"
     ("o" "Output" tla-tools-show-output)
     ("e" "Error trace" tla-tools-show-trace)]])

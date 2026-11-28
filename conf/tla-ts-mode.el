@@ -697,6 +697,13 @@ non-blank line, and that line's indentation plus
                 (push (tla-ts-mode--column start) stops))))))
       (sort (delete-dups stops) #'<))))
 
+(defun tla-ts-mode-reindent ()
+  "Reindent the region if it is active, else the whole buffer."
+  (interactive)
+  (if (use-region-p)
+      (indent-region (region-beginning) (region-end))
+    (indent-region (point-min) (point-max))))
+
 (defun tla-ts-mode-indent-for-tab ()
   "Indent the current line, or the region if it is active.
 Indent as the rules decide; on lines they leave alone (comments), and
