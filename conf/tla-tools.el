@@ -1618,12 +1618,117 @@ Each state lists the variables, marking with * those the step changed.
     "ACTION_CONSTRAINTS" "SYMMETRY" "VIEW" "CHECK_DEADLOCK" "POSTCONDITION" "ALIAS")
   "The keywords of TLC configuration files.")
 
+(defconst tla-cfg--assignment-regexp
+  "^[ \t]*\\(?:CONSTANTS?[ \t]+\\)?\\([[:alpha:]_][[:alnum:]_]*\\)[ \t]*\\(?:=\\|<-\\)"
+  "Regexp for a constant assignment or substitution; group 1 is the name.")
+
+(defconst tla-cfg--operator-keywords
+  '("INIT" "NEXT" "SPECIFICATION" "INVARIANT" "INVARIANTS" "PROPERTY" "PROPERTIES"
+    "CONSTRAINT" "CONSTRAINTS" "ACTION_CONSTRAINT" "ACTION_CONSTRAINTS" "SYMMETRY"
+    "VIEW" "POSTCONDITION" "ALIAS")
+  "The config keywords followed by names of definitions.")
+
 (defvar tla-cfg-mode-font-lock-keywords
   `((,(regexp-opt tla-cfg-keywords 'words) . font-lock-keyword-face)
     (,(regexp-opt '("TRUE" "FALSE") 'words) . font-lock-constant-face)
-    ("^[ \t]*\\(?:CONSTANTS?[ \t]+\\)?\\([[:alpha:]_][[:alnum:]_]*\\)[ \t]*\\(?:=\\|<-\\)"
-     1 font-lock-variable-name-face))
+    (,tla-cfg--assignment-regexp 1 font-lock-variable-name-face))
   "Font lock keywords for `tla-cfg-mode'.")
+
+(defun tla-cfg--section (pos)
+  "Return the config keyword whose section POS is in, or nil."
+  (save-excursion
+    (goto-char pos)
+    (let ((regexp (regexp-opt tla-cfg-keywords 'symbols))
+          section)
+      (while (and (null section) (re-search-backward regexp nil t))
+        (unless (nth 8 (syntax-ppss))
+          (setq section (match-string-no-properties 0))))
+      section)))
+
+(defun tla-cfg--spec-names (spec)
+  "Return the names SPEC defines and imports, as (NAME KIND MODULE) lists.
+A buffer visiting SPEC is used as it is, unsaved changes included."
+  (pcase-let ((`(,defs ,imports)
+               (if-let* ((buffer (find-buffer-visiting spec))
+                         ((eq (buffer-local-value 'major-mode buffer) 'tla-ts-mode)))
+                   (with-current-buffer buffer (tla-ts-mode--buffer-module))
+                 (tla-ts-mode--file-module spec))))
+    (append (cl-loop for (name kind) in defs
+                     unless (memq kind tla-ts-mode--pcal-only-kinds)
+                     collect (list name kind nil))
+            (tla-ts-mode--module-exports imports (file-name-directory spec)))))
+
+(defun tla-cfg--assigned-constants (beg)
+  "Return the constants the config assigns, except the one at BEG."
+  (save-excursion
+    (goto-char (point-min))
+    (let (names)
+      (while (re-search-forward tla-cfg--assignment-regexp nil t)
+        (unless (or (= (match-beginning 1) beg) (nth 8 (syntax-ppss (match-beginning 1))))
+          (push (match-string-no-properties 1) names)))
+      names)))
+
+(defun tla-cfg--completion-candidates (beg)
+  "Return the completion candidates for the word at BEG in a config.
+They have the text properties of `tla-ts-mode--completion-candidates'."
+  (let* ((before (buffer-substring-no-properties (line-beginning-position) beg))
+         (first-word (string-blank-p before))
+         (section (tla-cfg--section beg))
+         (spec (and buffer-file-name (tla-tools-config-spec buffer-file-name)))
+         (names (and spec (tla-cfg--spec-names spec)))
+         (seen (make-hash-table :test #'equal))
+         candidates)
+    (cl-labels ((add (name kind &optional module)
+                  (unless (gethash name seen)
+                    (puthash name t seen)
+                    (push (propertize name 'tla-ts-mode-kind kind 'tla-ts-mode-module module)
+                          candidates)))
+                (add-names (kinds &optional exclude)
+                  ;; Standard module operators (Len, Cardinality...) are
+                  ;; only useful as substitutions.
+                  (let ((standard (not (string-match-p "<-[ \t]*\\'" before))))
+                    (pcase-dolist (`(,name ,kind ,module) names)
+                      (when (and (memq kind kinds) (not (member name exclude))
+                                 (not (and standard
+                                           (assoc module tla-ts-mode--standard-modules))))
+                        (add name kind module))))))
+      (cond
+       ;; A substitution: N <- Op.
+       ((string-match-p "<-[ \t]*\\'" before) (add-names '(operator)))
+       ;; A value: N = 3, N = {a, b}.
+       ((string-match-p "=[ \t]*\\'\\|[{,][ \t]*\\'" before))
+       ((member section '("CONSTANT" "CONSTANTS"))
+        (add-names '(constant) (tla-cfg--assigned-constants beg)))
+       ((member section tla-cfg--operator-keywords) (add-names '(operator)))
+       ((equal section "CHECK_DEADLOCK")
+        (unless first-word
+          (add "TRUE" 'keyword)
+          (add "FALSE" 'keyword))))
+      (when first-word
+        (dolist (keyword tla-cfg-keywords)
+          (add keyword 'keyword))))
+    (nreverse candidates)))
+
+(defun tla-cfg-completion-at-point ()
+  "Complete the keyword or name at point in a TLC config.
+After CONSTANTS, offer the specification's constants that the config
+does not assign yet; after INIT, INVARIANT, PROPERTY and the like, and
+after <-, its definitions and those of the modules it imports; at the
+start of a line, the config keywords."
+  (let* ((beg (save-excursion (skip-chars-backward "[:alnum:]_") (point)))
+         (end (save-excursion (skip-chars-forward "[:alnum:]_") (point))))
+    (unless (or (nth 8 (save-excursion (syntax-ppss beg)))
+                (string-match-p "\\`[0-9]" (buffer-substring-no-properties beg end)))
+      (let (candidates)
+        (list beg end
+              (lambda (string pred action)
+                (complete-with-action
+                 action
+                 (or candidates (setq candidates (tla-cfg--completion-candidates beg)))
+                 string pred))
+              :exclusive 'no
+              :annotation-function #'tla-ts-mode--completion-annotation
+              :company-kind #'tla-ts-mode--completion-kind)))))
 
 ;;;###autoload
 (define-derived-mode tla-cfg-mode prog-mode "TLC-Config"
@@ -1633,6 +1738,7 @@ Each state lists the variables, marking with * those the step changed.
   (setq-local comment-start "\\* ")
   (setq-local comment-start-skip "\\\\\\*+[ \t]*\\|(\\*+[ \t]*")
   (setq-local font-lock-defaults '(tla-cfg-mode-font-lock-keywords))
+  (add-hook 'completion-at-point-functions #'tla-cfg-completion-at-point nil t)
   (tla-tools-mode 1))
 
 (defun tla-tools--config-text (file)
