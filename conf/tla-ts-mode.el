@@ -14,6 +14,7 @@
 (eval-when-compile (require 'cl-lib) (require 'rx))
 
 (autoload 'tla-ts-mode-eldoc "tla-ts-mode-doc")
+(autoload 'tla-ts-mode-pretty-print "tla-ts-mode-pretty" nil t)
 (autoload 'tla-ts-mode-xref-backend "tla-ts-mode-xref")
 (autoload 'tla-cfg-xref-backend "tla-ts-mode-xref")
 

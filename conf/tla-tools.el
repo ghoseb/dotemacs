@@ -2054,7 +2054,10 @@ TLC stops once it has read the config, before it checks the model."
     ("t" "Translate PlusCal" tla-tools-translate)
     ("=" tla-ts-mode-reindent
      :description (lambda () (if (use-region-p) "Reindent region" "Reindent buffer"))
-     :if (lambda () (derived-mode-p 'tla-ts-mode)))]
+     :if (lambda () (derived-mode-p 'tla-ts-mode)))
+    ("u" "Unicode view" tla-ts-mode-pretty-print
+     :if (lambda () (and (derived-mode-p 'tla-ts-mode)
+                         (not (derived-mode-p 'tla-ts-pretty-mode)))))]
    ["Results"
     ("o" "Output" tla-tools-show-output)
     ("e" "Error trace" tla-tools-show-trace)]])
