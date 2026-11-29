@@ -13,6 +13,8 @@
 (require 'treesit)
 (eval-when-compile (require 'cl-lib) (require 'rx))
 
+(autoload 'tla-ts-mode-eldoc "tla-ts-mode-doc")
+
 (add-to-list 'treesit-language-source-alist
              '(tlaplus "https://github.com/tlaplus-community/tree-sitter-tlaplus"
                        :commit "add40814fda369f6efd989977b2c498aaddde984"))
@@ -1131,6 +1133,7 @@ or comments, except inside PlusCal algorithms, or after a backslash."
                   ("Macro" "\\`pcal_macro\\'" nil nil)))
 
     (add-hook 'completion-at-point-functions #'tla-ts-mode-completion-at-point nil t)
+    (add-hook 'eldoc-documentation-functions #'tla-ts-mode-eldoc nil t)
 
     (treesit-major-mode-setup)))
 
