@@ -1752,6 +1752,7 @@ start of a line, the config keywords."
   (setq-local comment-start-skip "\\\\\\*+[ \t]*\\|(\\*+[ \t]*")
   (setq-local font-lock-defaults '(tla-cfg-mode-font-lock-keywords))
   (add-hook 'completion-at-point-functions #'tla-cfg-completion-at-point nil t)
+  (add-hook 'xref-backend-functions #'tla-cfg-xref-backend nil t)
   (tla-tools-mode 1))
 
 (defun tla-tools--config-text (file)

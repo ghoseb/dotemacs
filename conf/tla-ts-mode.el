@@ -14,6 +14,8 @@
 (eval-when-compile (require 'cl-lib) (require 'rx))
 
 (autoload 'tla-ts-mode-eldoc "tla-ts-mode-doc")
+(autoload 'tla-ts-mode-xref-backend "tla-ts-mode-xref")
+(autoload 'tla-cfg-xref-backend "tla-ts-mode-xref")
 
 (add-to-list 'treesit-language-source-alist
              '(tlaplus "https://github.com/tlaplus-community/tree-sitter-tlaplus"
@@ -965,7 +967,8 @@ as MODULE.tla in DIR.  Their own imports are followed too."
 (defun tla-ts-mode--bound-names (node)
   "Return the identifier nodes that NODE binds in its subexpressions.
 These are operator parameters, quantifier and CHOOSE variables, LET
-definitions, and PlusCal procedure, macro, process and `with' variables."
+definitions, the NEW names of ASSUME ... PROVE, proof DEFINE definitions,
+and PlusCal procedure, macro, process and `with' variables."
   (let (names)
     (dolist (child (treesit-node-children node t))
       (pcase (treesit-node-type child)
@@ -975,7 +978,8 @@ definitions, and PlusCal procedure, macro, process and `with' variables."
          (push (treesit-node-child-by-field-name child "name") names))
         ((or "quantifier_bound" "tuple_of_identifiers" "recursive_declaration"
              "pcal_proc_decl" "pcal_proc_var_decls" "pcal_proc_var_decl"
-             "pcal_macro_decl")
+             "pcal_macro_decl" "assume_prove" "new" "proof_step"
+             "definition_proof_step")
          (setq names (nconc (tla-ts-mode--bound-names child) names)))))
     (seq-filter (lambda (n) (equal (treesit-node-type n) "identifier"))
                 (nreverse names))))
@@ -990,7 +994,7 @@ definitions, and PlusCal procedure, macro, process and `with' variables."
              "pcal_algorithm" "pcal_algorithm_body" "pcal_definitions"))
         (type
          (when (member type '("pcal_process" "pcal_procedure"))
-           (push (cons "self" nil) names))
+           (push (cons "self" (treesit-node-start node)) names))
          ;; A definition's own name is a module-level name, not a local one;
          ;; a process's name is the process variable, as in (p \in Procs).
          (let ((own-name (and (not (equal type "pcal_process"))
@@ -1134,6 +1138,7 @@ or comments, except inside PlusCal algorithms, or after a backslash."
 
     (add-hook 'completion-at-point-functions #'tla-ts-mode-completion-at-point nil t)
     (add-hook 'eldoc-documentation-functions #'tla-ts-mode-eldoc nil t)
+    (add-hook 'xref-backend-functions #'tla-ts-mode-xref-backend nil t)
 
     (treesit-major-mode-setup)))
 
