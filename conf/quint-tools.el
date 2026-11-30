@@ -100,6 +100,10 @@ one of QUALIFIERS are returned."
       (group (+ digit)) ":" (group (+ digit)) eol)
   "Regexp matching the location line quint prints after an error.")
 
+(defconst quint-tools--output-regexp
+  (rx (group "/" (* (not (any " ,\n"))) "/_apalache-out/" (* (not (any " ,\n")))))
+  "Regexp matching a file or directory Apalache wrote, such as a trace.")
+
 (defconst quint-tools--seed-regexp
   (rx "Use " (group "--seed=0x" (+ hex)) (* " --" (+ (not (any " \n"))))
       " to " (or "reproduce" "repeat"))
@@ -118,9 +122,11 @@ one of QUALIFIERS are returned."
 
 (define-compilation-mode quint-tools-compilation-mode "Quint"
   "Mode for the output of the quint command line tool."
-  (setq-local compilation-error-regexp-alist '(quint))
+  (setq-local compilation-error-regexp-alist '(quint quint-output))
+  ;; Output files are links of type info, which `next-error' skips.
   (setq-local compilation-error-regexp-alist-alist
-              `((quint ,quint-tools--error-regexp 1 2 3 2)))
+              `((quint ,quint-tools--error-regexp 1 2 3 2)
+                (quint-output ,quint-tools--output-regexp 1 nil nil 0)))
   (setq-local compilation-mode-font-lock-keywords
               quint-tools-compilation-font-lock-keywords))
 
