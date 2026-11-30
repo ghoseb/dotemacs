@@ -441,8 +441,7 @@ See `tla-tools-config-spec'; tla-tools loads only next to .tla files."
 
 
 (use-package quint-ts-mode
-  :straight nil
-  :load-path "conf"
+  :straight (:host github :repo "ghoseb/quint-ts-mode")
   :mode "\\.qnt\\'"
   :hook (quint-ts-mode . bg/quint-eglot)
   :init
@@ -465,17 +464,15 @@ Completion merges the server's candidates with the tree-sitter ones."
                           (seq-remove (lambda (f)
                                         (memq f '(eglot-completion-at-point
                                                   quint-ts-mode-completion-at-point)))
-                                      completion-at-point-functions))))))
-  (with-eval-after-load 'eglot
-    (add-to-list 'eglot-server-programs
-                 '(quint-ts-mode "quint-language-server" "--stdio"))))
+                                      completion-at-point-functions)))))))
 
 
+;; Part of the quint-ts-mode package.
 (use-package quint-tools
   :straight nil
-  :load-path "conf"
   :hook (quint-ts-mode . quint-tools-mode)
-  :commands (quint-tools-menu quint-tools-repl)
+  :custom
+  (quint-tools-apalache-directory "/tmp/")
   :init
   ;; quint prints plain output through a pipe; keep it out of ghostel.
   (with-eval-after-load 'ghostel-compile
