@@ -473,6 +473,7 @@ Completion merges the server's candidates with the tree-sitter ones."
   :hook (quint-ts-mode . quint-tools-mode)
   :custom
   (quint-tools-apalache-directory "/tmp/")
+  (quint-tools-pretty-print-json t)
   :init
   ;; quint prints plain output through a pipe; keep it out of ghostel.
   (with-eval-after-load 'ghostel-compile
