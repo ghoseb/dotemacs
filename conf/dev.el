@@ -680,6 +680,17 @@ Completion merges the server's candidates with the tree-sitter ones."
       (global-treesit-fold-indicators-mode 1)))
   (add-hook 'after-change-major-mode-hook #'bg/treesit-fold--load-on-demand)
   :config
+  ;; At the first character of a buffer, tree-sitter finds no node smaller
+  ;; than the whole file, so a fold starting there (a header comment)
+  ;; could not be toggled, from the fringe either.  Look one character
+  ;; further.
+  (define-advice treesit-fold--foldable-node-at-pos
+      (:around (fn &optional pos) bg/first-char)
+    (let ((pos (or pos (point))))
+      (or (funcall fn pos)
+          (and (= pos (point-min)) (< pos (point-max))
+               (funcall fn (1+ pos))))))
+
   ;; treesit-fold only ships rules for `zig-mode', written for the old
   ;; grammar's node names; these match tree-sitter-grammars/tree-sitter-zig.
   (defun bg/treesit-fold-range-zig-braces (node offset)
