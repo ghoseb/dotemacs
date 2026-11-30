@@ -7,6 +7,9 @@
 
 (global-set-key "\C-xk" 'bg/kill-current-buffer)
 
+;; Killing a buffer also closes a window that was split off to show it.
+(setq kill-buffer-quit-windows t)
+
 
 (defun bg/set-global-font-size (font-size)
   "Change FONT-SIZE utility function (globally, all windows)."
