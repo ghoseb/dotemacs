@@ -440,6 +440,54 @@ See `tla-tools-config-spec'; tla-tools loads only next to .tla files."
       (popper--set-reference-vars))))
 
 
+(use-package quint-ts-mode
+  :straight nil
+  :load-path "conf"
+  :mode "\\.qnt\\'"
+  :hook (quint-ts-mode . bg/quint-eglot)
+  :init
+  (defun bg/quint-eglot ()
+    "Start Eglot in a Quint buffer, with hover and diagnostics in Flycheck.
+Completion merges the server's candidates with the tree-sitter ones."
+    (require 'eglot)
+    (setq-local eglot-ignored-server-capabilities
+                (remq :hoverProvider (default-value 'eglot-ignored-server-capabilities)))
+    (add-hook 'eglot-managed-mode-hook #'bg/quint-eglot-managed nil t)
+    (eglot-ensure))
+  (defun bg/quint-eglot-managed ()
+    "Set up Flycheck and completion when Eglot starts or stops managing."
+    (let ((managed (eglot-managed-p)))
+      (flycheck-eglot-mode (if managed 1 -1))
+      (when managed
+        (setq-local completion-at-point-functions
+                    (cons (cape-capf-super #'eglot-completion-at-point
+                                           #'quint-ts-mode-completion-at-point)
+                          (seq-remove (lambda (f)
+                                        (memq f '(eglot-completion-at-point
+                                                  quint-ts-mode-completion-at-point)))
+                                      completion-at-point-functions))))))
+  (with-eval-after-load 'eglot
+    (add-to-list 'eglot-server-programs
+                 '(quint-ts-mode "quint-language-server" "--stdio"))))
+
+
+(use-package quint-tools
+  :straight nil
+  :load-path "conf"
+  :hook (quint-ts-mode . quint-tools-mode)
+  :commands (quint-tools-menu quint-tools-repl)
+  :init
+  ;; quint prints plain output through a pipe; keep it out of ghostel.
+  (with-eval-after-load 'ghostel-compile
+    (add-to-list 'ghostel-compile-global-mode-excluded-modes 'quint-tools-compilation-mode))
+  ;; Show the quint output buffers as popper popups.
+  (with-eval-after-load 'popper
+    (dolist (mode '(quint-tools-compilation-mode quint-tools-repl-mode))
+      (add-to-list 'popper-reference-buffers mode t))
+    (when (bound-and-true-p popper-mode)
+      (popper--set-reference-vars))))
+
+
 (use-package dockerfile-ts-mode
   :straight (:type built-in)
   :hook (dockerfile-ts-mode . bg/dockerfile-ts-mode-embed-bash)
