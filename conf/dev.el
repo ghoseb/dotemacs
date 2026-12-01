@@ -413,25 +413,19 @@
 
 
 (use-package tla-ts-mode
-  :straight nil
-  :load-path "conf"
-  :mode "\\.tla\\'")
+  :straight (:host github :repo "ghoseb/tla-ts-mode")
+  :mode "\\.tla\\'"
+  :custom
+  ;; Keep my ligatures, search and cursor flash in the Unicode view.
+  (tla-ts-mode-pretty-keep-modes
+   '(font-lock-mode eldoc-mode ligature-mode ctrlf-local-mode pulsar-mode)))
 
 
+;; Part of the tla-ts-mode package.
 (use-package tla-tools
   :straight nil
-  :load-path "conf"
   :hook (tla-ts-mode . tla-tools-mode)
-  :commands (tla-cfg-mode tla-tools-menu tla-tools-config-spec)
   :init
-  (defun bg/tla-cfg-file-p ()
-    "Return non-nil in a TLC config: a .cfg file that belongs to a .tla file.
-See `tla-tools-config-spec'; tla-tools loads only next to .tla files."
-    (and buffer-file-name
-         (string-suffix-p ".cfg" buffer-file-name)
-         (directory-files (file-name-directory buffer-file-name) nil "\\.tla\\'" t 1)
-         (tla-tools-config-spec buffer-file-name)))
-  (add-to-list 'magic-mode-alist '(bg/tla-cfg-file-p . tla-cfg-mode))
   ;; Show the TLA+ tool output and TLC trace buffers as popper popups.
   (with-eval-after-load 'popper
     (dolist (mode '(tla-tools-output-mode tla-tools-trace-mode))
