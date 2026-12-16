@@ -141,18 +141,6 @@ Runs after fontaine preset changes and theme loads so overrides survive both."
   (set-fringe-bitmap-face 'left-curly-arrow 'bg/custom-curly-face))
 
 
-(use-package highlight-indent-guides
-  :commands (highlight-indent-guides-mode)
-  :custom
-  (highlight-indent-guides-method 'character)
-  (highlight-indent-guides-responsive 'top)
-  (highlight-indent-guides-auto-enabled nil)
-  (highlight-indent-guides-character #x258f)
-  :config
-  (set-face-foreground 'highlight-indent-guides-character-face (ef-themes-get-color-value 'bg-active))
-  (set-face-foreground 'highlight-indent-guides-top-character-face (ef-themes-get-color-value 'fg-dim)))
-
-
 (use-package indent-bars
   :commands (indent-bars-mode)
   :custom

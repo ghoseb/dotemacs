@@ -265,15 +265,6 @@
   (add-to-list 'project-switch-commands '(magit-project-status "Magit") t))
 
 
-(use-package rg
-  :commands (rg-menu rg-dwim)
-  :ensure-system-package (rg . ripgrep)
-  :bind (("C-c s" . rg-menu)
-         ("C-c d" . rg-dwim))
-  :config
-  (rg-enable-default-bindings))
-
-
 (use-package python
   :straight (:type built-in)
   :mode ("\\.py\\'" . python-ts-mode)
@@ -492,13 +483,6 @@ Completion merges the server's candidates with the tree-sitter ones."
                                                  string-interpolation variable)
                                (bracket delimiter misc-punctuation operator))))
       (treesit-font-lock-recompute-features))))
-
-
-(use-package deadgrep
-  :straight (deadgrep :type git
-                      :host github
-                      :repo "Wilfred/deadgrep")
-  :bind ("<f5>" . deadgrep))
 
 
 (use-package jinx
