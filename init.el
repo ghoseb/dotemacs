@@ -56,14 +56,12 @@
 
 ;; GC Hack
 (use-package gcmh
-  :straight t
   :demand t
   :config
   (gcmh-mode 1))
 
 
 (use-package benchmark-init
-  :straight t
   :demand t
   :config
   (add-hook 'emacs-startup-hook 'benchmark-init/deactivate))

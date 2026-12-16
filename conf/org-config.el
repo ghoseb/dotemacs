@@ -7,7 +7,6 @@
 
 
 (use-package verb
-  :straight t
   :after org
   :commands (verb-send-request-on-point-other-window-stay)
   :config
@@ -43,7 +42,6 @@
 
 
 (use-package org
-  :straight t
   :commands (org-mode)
   :mode ("\\.org\\'" . org-mode)
   :hook (org-mode . bg/org-setup)
@@ -65,12 +63,10 @@
 
 (use-package org-appear
   :after (org)
-  :straight t
   :hook (org-mode . org-appear-mode))
 
 
 (use-package org-modern
-  :straight t
   :hook
   (org-mode . org-modern-mode)
   :custom
@@ -78,7 +74,6 @@
 
 
 (use-package visual-fill-column
-  :straight t
   :commands (visual-fill-column-mode)
   :custom
   (visual-fill-column-width 100)
@@ -86,7 +81,6 @@
 
 
 (use-package org-present
-  :straight t
   :commands (org-present-mode)
   :init
   (defvar bg--header-line-face-remap-cookie nil "Var to store the face remapping cookie.")

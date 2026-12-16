@@ -19,7 +19,6 @@
 
 
 (use-package cider
-  :straight t
   :hook (clojure-mode . cider-mode)
   :bind (("C-c C-l" . cider-repl-clear-buffer))
   :custom

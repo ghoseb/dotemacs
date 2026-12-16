@@ -21,7 +21,6 @@
   (xref-search-program 'ripgrep))
 
 (use-package apheleia
-  :straight t
   :hook (prog-mode . apheleia-mode)
   ;; FIXME: Clj specific stuff should be moved out of here
   ;; :ensure-system-package cljstyle
@@ -37,7 +36,6 @@
 
 
 (use-package magit
-  :straight t
   :commands (magit-status)
   :custom
   (magit-display-buffer-function #'magit-display-buffer-same-window-except-diff-v1)
@@ -73,14 +71,12 @@
 
 
 (use-package git-modes
-  :straight t
   :mode (("\\.gitattributes\\'" . gitattributes-mode)
          ("\\.gitconfig\\'" . gitconfig-mode)
          ("\\.gitignore\\'" . gitignore-mode)))
 
 
 (use-package diff-hl
-  :straight t
   :after magit
   :hook
   (magit-post-refresh . #'diff-hl-magit-post-refresh)
@@ -98,7 +94,6 @@
 
 ;; NOTE: Load this after `ef-themes` because we depend on their colors
 (use-package hl-todo
-  :straight t
   :after (ef-themes)
   :init
   (global-hl-todo-mode 1)
@@ -121,7 +116,6 @@
 
 
 (use-package rainbow-delimiters
-  :straight t
   :hook ((prog-mode . rainbow-delimiters-mode)
          (emacs-lisp-mode . rainbow-delimiters-mode)))
 
@@ -170,7 +164,6 @@
 
 
 (use-package markdown-mode
-  :straight t
   :blackout "μ "
   :ensure-system-package (multimarkdown)
   :commands (markdown-mode gfm-mode)
@@ -223,8 +216,6 @@
   (add-hook 'modus-themes-post-load-hook #'bg/setup-markdown-code-face))
 
 
-(use-package yaml-mode :straight t)
-
 (use-package yaml-ts-mode
   :straight (:type built-in)
   :blackout "☰"
@@ -232,7 +223,6 @@
 
 
 (use-package flycheck
-  :straight t
   :config
   (setq-default flycheck-indication-mode 'left-fringe)
   (setq-default flycheck-highlighting-mode 'columns)
@@ -276,7 +266,6 @@
 
 
 (use-package rg
-  :straight t
   :commands (rg-menu rg-dwim)
   :ensure-system-package (rg . ripgrep)
   :bind (("C-c s" . rg-menu)
@@ -295,7 +284,6 @@
 
 (use-package pet
   :disabled t
-  :straight t
   :commands (pet-mode)
   :init
   (add-hook 'python-base-mode-hook 'pet-mode -10)
@@ -308,7 +296,6 @@
 
 
 (use-package combobulate
-  :straight t
   :disabled t
   :custom
   (combobulate-key-prefix "C-c o")
@@ -316,7 +303,6 @@
 
 
 (use-package paredit
-  :straight t
   :blackout t
   :bind
   (:map paredit-mode-map
@@ -353,19 +339,18 @@
 
 
 (use-package sql-indent
-  :straight t
   :mode ("\\.sql\\'" . sqlind-minor-mode))
 
 
 (use-package csv-mode
-  :straight t
   :blackout "CSV"
   :mode ("\\.csv\\'" . csv-mode)
+  :hook (csv-mode . csv-align-mode)
+  :bind ("C-c C-h" . csv-header-line)
   :custom (csv-align-max-width 115))
 
 
 (use-package tempel
-  :straight t
   :custom
   (tempel-trigger-prefix "<")
   (tempel-path (expand-file-name "tempel-templates.el" bg--conf-dir))
@@ -408,7 +393,6 @@
 
 (use-package astro-ts-mode
   :blackout "Astro"
-  :straight t
   :mode ("\\.astro\\'" . astro-ts-mode))
 
 
@@ -524,12 +508,10 @@ Completion merges the server's candidates with the tree-sitter ones."
 
 
 (use-package elisp-slime-nav
-  :straight t
   :hook (emacs-lisp-mode . turn-on-elisp-slime-nav-mode))
 
 
 (use-package devdocs
-  :straight t
   :commands (devdocs-install devdocs-peruse devdocs-lookup))
 
 
@@ -551,48 +533,40 @@ Completion merges the server's candidates with the tree-sitter ones."
 
 
 (use-package transpose-frame
-  :straight t
   :commands (transpose-frame flip-frame flop-frame rotate-frame rotate-frame-clockwise rotate-frame-anti-clockwise))
 
 
 ;; Major mode for OCaml programming
 (use-package tuareg
-  :straight t
   :mode (("\\.ocamlinit\\'" . tuareg-mode)
          ("\\.ml\\'" . tuareg-mode)))
 
 ;; Major mode for editing Dune project files
-(use-package dune
-  :straight t)
+(use-package dune)
 
 ;; Merlin provides advanced IDE features
 (use-package merlin
-  :straight t
   :hook
   (tuareg-mode . merlin-mode)
   :config
   (setq merlin-error-after-save nil))
 
 (use-package merlin-eldoc
-  :straight t
   :hook (tuareg-mode . merlin-eldoc-setup))
 
 ;; This uses Merlin internally
 (use-package flycheck-ocaml
-  :straight t
   :hook
   (tuareg-mode . flycheck-ocaml-setup))
 
 
 (use-package utop
-  :straight t
   :hook (tuareg-mode . utop-minor-mode)
   :config
   (setq utop-command "opam exec -- dune utop . -- -emacs"))
 
 
 (use-package gptel
-  :straight t
   :init
   ;; Instruct `auth-source` to look into ~/.emacs.d/ for secrets
   (with-eval-after-load 'auth-source
@@ -781,7 +755,6 @@ MODE defaults to `major-mode'."
 
 
 (use-package emmet-mode
-  :straight t
   :commands (emmet-mode)
   :hook
   ((sgml-mode . emmet-mode)
@@ -789,7 +762,6 @@ MODE defaults to `major-mode'."
 
 
 (use-package symbol-overlay
-  :straight t
   :hook
   ((prog-mode text-mode) . symbol-overlay-mode)
   :custom-face
@@ -817,12 +789,10 @@ MODE defaults to `major-mode'."
                                     :inherit unspecified)))))
 
 
-(use-package symbol-overlay-mc
-  :straight t)
+(use-package symbol-overlay-mc)
 
 
 (use-package casual-symbol-overlay
-  :straight t
   :after (symbol-overlay)
   :commands (casual-symbol-overlay-tmenu)
   :bind

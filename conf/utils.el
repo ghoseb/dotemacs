@@ -23,7 +23,6 @@
 ;; -- never downloaded -- and the compiled dylib lands in the dotemacs var dir
 ;; so straight/package rebuilds never clobber a loaded module.
 (use-package ghostel
-  :straight t
   :blackout "👻"
   :hook (after-init . ghostel-status-indicator-mode)
   :bind (:map ghostel-semi-char-mode-map
@@ -55,7 +54,6 @@ Kill to end of line and copy the killed text to the `kill-ring'."
 ;; Consult integration: pick/create terminals with live preview, add ghostel
 ;; sources to `consult-buffer'/`consult-bookmark', and match across soft wraps.
 (use-package consult-ghostel
-  :straight t
   :after ghostel
   :hook (after-init . consult-ghostel-mode)
   :bind (("C-x m" . consult-ghostel)
@@ -97,12 +95,10 @@ Kill to end of line and copy the killed text to the `kill-ring'."
 
 
 (use-package centaur-tabs
-  :straight t
   :commands (centaur-tabs-mode centaur-tabs-local-mode)
   :custom
   (centaur-tabs-style "bar")
   (centaur-tabs-set-bar 'left)
-  (x-underline-at-descent-line t)
   (centaur-tabs-set-close-button nil)
   (centaur-tabs-close-button "×")
   (centaur-tabs-height 28)
@@ -190,7 +186,6 @@ Kill to end of line and copy the killed text to the `kill-ring'."
   :straight (:host github :repo "xenodium/time-zones"))
 
 (use-package crux
-  :straight t
   :bind
   ([remap kill-whole-line] . #'crux-kill-whole-line)
   ("s-r" . #'crux-recentf-find-file)
@@ -199,7 +194,6 @@ Kill to end of line and copy the killed text to the `kill-ring'."
   ("C-8" . #'crux-find-user-init-file))
 
 (use-package keycast
-  :straight t
   :commands bg/toggle-keycast
   :config
   (defun bg/toggle-keycast()
@@ -212,14 +206,6 @@ Kill to end of line and copy the killed text to the `kill-ring'."
       (add-hook 'pre-command-hook 'keycast--update t)
       (message "Keycast ON"))))
 
-
-(use-package csv-mode
-  :straight t
-  :mode "\\.csv\\'"
-  :hook
-  (csv-mode . csv-align-mode)
-  :bind
-  ("C-c C-h" . csv-header-line))
 
 (use-package zone-select
   :straight (zone-select :type git :host github :repo "kawabata/zone-select"))

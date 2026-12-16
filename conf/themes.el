@@ -81,7 +81,6 @@ Runs after fontaine preset changes and theme loads so overrides survive both."
 
 
 (use-package doom-modeline
-  :straight t
   :hook (after-init . doom-modeline-mode)
   :custom-face
   (doom-modeline-buffer-minor-mode ((t (:family ,bg--mode-line-font :weight light))))
@@ -98,16 +97,16 @@ Runs after fontaine preset changes and theme loads so overrides survive both."
 
 
 (use-package modus-themes
-  :straight (modus-themes :type git :host github :repo "protesilaos/modus-themes"))
-
-(use-package ef-themes
-  :straight (ef-themes :type git :host github :repo "protesilaos/ef-themes")
-  :demand t
+  :straight (modus-themes :type git :host github :repo "protesilaos/modus-themes")
   :custom
   (modus-themes-region '(intense no-extend neutral))
   (modus-themes-variable-pitch-ui nil)
   (modus-themes-disable-other-themes t)
-  (modus-themes-to-toggle '(ef-dream ef-light))
+  (modus-themes-to-toggle '(ef-dream ef-light)))
+
+(use-package ef-themes
+  :straight (ef-themes :type git :host github :repo "protesilaos/ef-themes")
+  :demand t
   :init
   ;; NOTE: Keeping this only for documentation purposes, actual setup happens with `hl-todo`
   (defun bg/ef-themes-hl-todo-faces ()
@@ -143,7 +142,6 @@ Runs after fontaine preset changes and theme loads so overrides survive both."
 
 
 (use-package highlight-indent-guides
-  :straight t
   :commands (highlight-indent-guides-mode)
   :custom
   (highlight-indent-guides-method 'character)
@@ -156,7 +154,6 @@ Runs after fontaine preset changes and theme loads so overrides survive both."
 
 
 (use-package indent-bars
-  :straight t
   :commands (indent-bars-mode)
   :custom
   (indent-bars-no-descend-lists t)
@@ -228,7 +225,6 @@ Runs after fontaine preset changes and theme loads so overrides survive both."
 
 ;; Replacement for `golden-ratio`
 (use-package zoom
-  :straight t
   :hook (after-init . zoom-mode)
   :init
   (defun size-callback ()
@@ -241,6 +237,5 @@ Runs after fontaine preset changes and theme loads so overrides survive both."
 
 
 (use-package hide-mode-line
-  :straight t
   :hook
   (treemacs-mode . hide-mode-line-mode))

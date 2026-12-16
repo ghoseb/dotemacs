@@ -27,6 +27,7 @@
   (use-dialog-box nil)
   (use-file-dialog nil)
   (custom-safe-themes t)
+  (x-underline-at-descent-line t)
 
   ;; Scrolling (`ultra-scroll' sets `scroll-conservatively' and `scroll-margin')
   (scroll-preserve-screen-position 1)
@@ -38,7 +39,10 @@
   (completion-cycle-threshold 3)
   (history-delete-duplicates t)
   ;; Do not allow the cursor in the minibuffer prompt
-  (minibuffer-prompt-properties '(read-only t cursor-intangible t face minibuffer-prompt))
+  (minibuffer-prompt-properties
+   '(read-only t
+               cursor-intangible t
+               face (:inherit minibuffer-prompt :weight bold :height 1.0)))
 
   ;; Quitting
   (confirm-kill-emacs #'yes-or-no-p)
@@ -109,7 +113,6 @@
 
 ;; Keep .emacs.d clean
 (use-package no-littering
-  :straight t
   :demand t
   :init
   (setq no-littering-etc-directory (expand-file-name "config/"  bg--save-dir)
@@ -125,7 +128,6 @@
 
 
 (use-package prescient
-  :straight t
   :demand t
   :custom
   (prescient-filter-method '(literal initialism prefix regexp fuzzy))
@@ -142,14 +144,12 @@
 
 
 (use-package nerd-icons
-  :straight t
   :demand t
   :custom
   (nerd-icons-font-family bg--nerd-font))
 
 
 (use-package nerd-icons-completion
-  :straight t
   :after (marginalia)
   :demand t
   :config
@@ -158,8 +158,7 @@
   (marginalia-mode . nerd-icons-completion-marginalia-setup))
 
 
-(use-package nerd-icons-corfu
-  :straight t)
+(use-package nerd-icons-corfu)
 
 
 (use-package vertico
@@ -191,10 +190,6 @@
   (read-file-name-completion-ignore-case t)
   (read-buffer-completion-ignore-case t)
   (completion-ignore-case t)
-  (minibuffer-prompt-properties
-   '(read-only t
-               cursor-intangible t
-               face (:inherit minibuffer-prompt :weight bold :height 1.0)))
   (vertico-count-format
    `("%-6s " . ,(concat (nerd-icons-octicon "nf-oct-search")
                         " (%s/%s)")))
@@ -212,7 +207,6 @@
 
 
 (use-package vertico-prescient
-  :straight t
   :after vertico
   :config
   (vertico-prescient-mode 1))
@@ -220,7 +214,6 @@
 
 (use-package marginalia
   :after vertico
-  :straight t
   :bind (:map minibuffer-local-map
               ("M-A" . marginalia-cycle))
   :custom
@@ -230,7 +223,6 @@
 
 
 (use-package ctrlf
-  :straight t
   :bind (("C-s" . ctrlf-forward-default)
          ("C-M-s" . ctrlf-forward-alternate)
          ("C-r" . ctrlf-backward-default)
@@ -239,7 +231,6 @@
 
 
 (use-package blackout
-  :straight t
   :demand t
   :config
   (blackout 'auto-fill-mode)
@@ -292,7 +283,6 @@
 
 
 (use-package corfu-prescient
-  :straight t
   :after (prescient corfu)
   :demand t
   :init
@@ -306,7 +296,6 @@
 
 
 (use-package orderless
-  :straight t
   :after (vertico prescient)
   :demand t
   :custom
@@ -317,14 +306,12 @@
 
 
 (use-package which-key
-  :straight t
   :hook (emacs-startup . which-key-mode)
   :custom
   (which-key-popup-type 'side-window))
 
 
 (use-package treemacs
-  :straight t
   :init
   (with-eval-after-load 'winum
     (define-key winum-keymap (kbd "M-0") #'treemacs-select-window))
@@ -358,7 +345,6 @@
 
 
 (use-package treemacs-nerd-icons
-  :straight t
   :demand t
   :after (treemacs nerd-icons)
   :config
@@ -366,20 +352,17 @@
 
 
 (use-package nerd-icons-dired
-  :straight t
   :hook
   (dired-mode . nerd-icons-dired-mode))
 
 
 (use-package treemacs-magit
-  :straight t
   :hook treemacs
   :after (treemacs magit)
   :ensure t)
 
 (use-package whitespace
   :disabled t
-  :straight t
   :commands (whitespace-mode)
   :hook ((prog-mode . whitespace-mode)
          (text-mode . whitespace-mode)
@@ -390,7 +373,6 @@
 
 
 (use-package multiple-cursors
-  :straight t
   :bind
   (("C-M-s-. C-M-s-." . mc/edit-lines)
    ("C->" . mc/mark-next-like-this)     ;FIXME: conflicts with paredit
@@ -399,7 +381,6 @@
 
 
 (use-package super-save
-  :straight t
   :init
   (super-save-mode 1)
   :config
@@ -447,7 +428,6 @@
 
 
 (use-package helpful
-  :straight t
   :bind
   ([remap describe-function] . helpful-callable)
   ([remap describe-command] . helpful-command)
@@ -456,7 +436,6 @@
 
 
 (use-package undo-fu
-  :straight t
   :bind (("M-z" . undo-fu-only-undo)
          ("M-Z" . undo-fu-only-redo))
   :init
@@ -464,20 +443,17 @@
 
 
 (use-package vundo
-  :straight t
   :commands vundo
   :custom
   (vundo-glyph-alist vundo-unicode-symbols))
 
 
 (use-package ace-window
-  :straight t
   :bind
   ("M-o" . ace-window))
 
 
 (use-package avy
-  :straight t
   :bind
   ("M-g M-c" . avy-goto-char-timer)
   ("M-g M-g" . avy-goto-line)
@@ -494,14 +470,12 @@
 
 
 (use-package casual-avy
-  :straight t
   :commands (casual-avy-tmenu)
   :bind
   ("M-g M-i" . casual-avy-tmenu))
 
 
 (use-package outline-indent
-  :straight t
   :disabled t
   :commands (outline-indent-minor-mode)
   :hook ((prog-mode . outline-indent-minor-mode))
@@ -520,7 +494,6 @@
 
 
 (use-package pulsar
-  :straight t
   :defer 5
   :after (ef-themes)
   :init
@@ -543,7 +516,6 @@
 
 
 (use-package expand-region
-  :straight t
   :bind
   ("C-=" . #'er/expand-region))
 
@@ -685,7 +657,6 @@ Explicit SOURCES are passed through unchanged."
 
 
 (use-package scrollkeeper
-  :straight t
   :bind
   ([remap scroll-up-command] . scrollkeeper-contents-up)
   ([remap scroll-down-command] . scrollkeeper-contents-down))
@@ -707,7 +678,6 @@ Explicit SOURCES are passed through unchanged."
 
 
 (use-package dired-subtree
-  :straight t
   :after dired
   :bind
   ( :map dired-mode-map
@@ -720,7 +690,6 @@ Explicit SOURCES are passed through unchanged."
 
 
 (use-package trashed
-  :straight t
   :commands (trashed)
   :config
   (setq trashed-action-confirmer 'y-or-n-p)
@@ -730,7 +699,6 @@ Explicit SOURCES are passed through unchanged."
 
 
 (use-package disproject
-  :straight t
   :after (project)
   :bind (:map ctl-x-map
               ("p" . disproject-dispatch)))
@@ -769,7 +737,6 @@ Explicit SOURCES are passed through unchanged."
 
 
 (use-package popper
-  :straight t
   :bind (("C-`"   . popper-toggle)
          ("M-`"   . popper-cycle)
          ("C-M-`" . popper-toggle-type))
@@ -827,7 +794,6 @@ the default, and savehist persists it (it held ~/.emacs.d/tree-sitter)."
 
 
 (use-package treesit-auto
-  :straight t
   :demand t
   :custom
   (treesit-auto-install 'prompt)
