@@ -306,6 +306,7 @@
 
 
 (use-package which-key
+  :straight (:type built-in)
   :hook (emacs-startup . which-key-mode)
   :custom
   (which-key-popup-type 'side-window))
