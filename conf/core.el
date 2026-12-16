@@ -208,6 +208,7 @@
 
 (use-package vertico-prescient
   :after vertico
+  :demand t
   :config
   (vertico-prescient-mode 1))
 
@@ -359,9 +360,8 @@
 
 
 (use-package treemacs-magit
-  :hook treemacs
   :after (treemacs magit)
-  :ensure t)
+  :demand t)
 
 (use-package whitespace
   :disabled t

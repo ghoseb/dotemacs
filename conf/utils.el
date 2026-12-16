@@ -14,7 +14,7 @@
 (defun bg/set-global-font-size (font-size)
   "Change FONT-SIZE utility function (globally, all windows)."
   (interactive
-   (list (read-number "Font size: " (/ bg--default-font-size 10))))
+   (list (read-number "Font size: " (/ (face-attribute 'default :height) 10))))
   (set-face-attribute 'default nil :height (* font-size 10)))
 
 
@@ -54,12 +54,11 @@ Kill to end of line and copy the killed text to the `kill-ring'."
 ;; Consult integration: pick/create terminals with live preview, add ghostel
 ;; sources to `consult-buffer'/`consult-bookmark', and match across soft wraps.
 (use-package consult-ghostel
-  :after ghostel
   :hook (after-init . consult-ghostel-mode)
   :bind (("C-x m" . consult-ghostel)
          :map project-prefix-map
-         ("m" . consult-ghostel-project)
-         ("M" . ghostel-project-list-buffers)
+         ("t" . consult-ghostel-project)
+         ("T" . ghostel-project-list-buffers)
          :map ghostel-semi-char-mode-map
          ("C-c h" . consult-ghostel-history)))
 

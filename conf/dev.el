@@ -4,7 +4,7 @@
   :straight (:type built-in)
   :hook
   (prog-mode . display-line-numbers-mode)
-  (modus-themes-post-load . #'bg/setup-line-number-faces)
+  (modus-themes-post-load . bg/setup-line-number-faces)
   :init
   (defun bg/setup-line-number-faces ()
     (set-face-attribute 'line-number nil
@@ -77,9 +77,9 @@
 
 
 (use-package diff-hl
-  :after magit
   :hook
-  (magit-post-refresh . #'diff-hl-magit-post-refresh)
+  (after-init . global-diff-hl-mode)
+  (magit-post-refresh . diff-hl-magit-post-refresh)
   :custom
   (diff-hl-side 'left)
   (diff-hl-margin-symbols-alist '((insert . "│")
@@ -88,8 +88,7 @@
                                   (unknown . "?")
                                   (ignored . "i")))
   :config
-  (setq vc-git-diff-switches '("--histogram"))
-  (global-diff-hl-mode))
+  (setq vc-git-diff-switches '("--histogram")))
 
 
 ;; NOTE: Load this after `ef-themes` because we depend on their colors
@@ -131,9 +130,11 @@
   :bind (:map eglot-mode-map
               ("C-c r" . eglot-rename))
   :hook
-  (go-mode . eglot-ensure)
+  ((go-mode go-ts-mode) . eglot-ensure)
   :config
   (jarchive-mode 1)
+  (setq-default eglot-workspace-configuration
+                '((:gopls . ((gofumpt . t)))))
   (add-to-list 'eglot-server-programs
                `((python-mode python-ts-mode)
                  "basedpyright-langserver" "--stdio"))
@@ -330,7 +331,7 @@
 
 
 (use-package sql-indent
-  :mode ("\\.sql\\'" . sqlind-minor-mode))
+  :hook (sql-mode . sqlind-minor-mode))
 
 
 (use-package csv-mode
@@ -505,11 +506,7 @@ Completion merges the server's candidates with the tree-sitter ones."
 
 
 (use-package go-mode
-  :after (eglot)
-  :mode "\\.go\\'"
-  :config
-  (setq-default eglot-workspace-configuration
-                '((:gopls . ((gofumpt . t))))))
+  :mode "\\.go\\'")
 
 
 (use-package rust-ts-mode
