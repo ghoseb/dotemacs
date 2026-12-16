@@ -21,7 +21,7 @@
   (xref-search-program 'ripgrep))
 
 (use-package apheleia
-  :hook (prog-mode . apheleia-mode)
+  :hook (after-init . apheleia-global-mode)
   ;; FIXME: Clj specific stuff should be moved out of here
   ;; :ensure-system-package cljstyle
   :config
@@ -31,8 +31,7 @@
   (add-to-list 'apheleia-mode-alist '(python-ts-mode . (isort ruff)))
   (add-to-list 'apheleia-mode-alist '(clojure-mode . cljstyle))
   (add-to-list 'apheleia-mode-alist '(clojurec-mode . cljstyle))
-  (add-to-list 'apheleia-mode-alist '(clojurescript-mode . cljstyle))
-  (apheleia-global-mode t))
+  (add-to-list 'apheleia-mode-alist '(clojurescript-mode . cljstyle)))
 
 
 (use-package magit
@@ -116,13 +115,11 @@
 
 
 (use-package rainbow-delimiters
-  :hook ((prog-mode . rainbow-delimiters-mode)
-         (emacs-lisp-mode . rainbow-delimiters-mode)))
+  :hook (prog-mode . rainbow-delimiters-mode))
 
 
 (use-package jarchive
-  :straight (jarchive :type git :host sourcehut :repo "dannyfreeman/jarchive")
-  :hook (clojure-mode . jarchive-mode))
+  :straight (jarchive :type git :host sourcehut :repo "dannyfreeman/jarchive"))
 
 
 ;; use eglot-mode as lsp client because it's a lot less intrusive
@@ -156,12 +153,11 @@
 (use-package markdown-mode
   :blackout "μ "
   :ensure-system-package (multimarkdown)
-  :commands (markdown-mode gfm-mode)
   :mode (("README\\.md\\'" . gfm-mode)
          ("\\.md\\'" . markdown-mode)
          ("\\.markdown\\'" . markdown-mode))
-  :init (setq markdown-command "multimarkdown")
   :custom
+  (markdown-command "multimarkdown")
   (markdown-fontify-code-block-natively t)
   (markdown-header-scaling t)
   (markdown-header-scaling-values '(1.4 1.3 1.2 1.1 1.0 0.9))
@@ -213,22 +209,20 @@
 
 
 (use-package flycheck
-  :config
-  (setq-default flycheck-indication-mode 'left-fringe)
-  (setq-default flycheck-highlighting-mode 'columns)
+  :custom
+  (flycheck-indication-mode 'left-fringe)
+  (flycheck-highlighting-mode 'columns)
   :hook
   ;; limiting its use because for other langs we have lsp
   ((emacs-lisp-mode . flycheck-mode)
    (flycheck-mode . flycheck-set-indication-mode)))
 
 
-(defcustom bg--project-root-markers
+(defvar bg--project-root-markers
   '("project.clj" "shadow-cljs.edn" ".git"
     "Cargo.toml" "compile_commands.json" "compile_flags.txt"
     "deps.edn" "pyproject.toml")
-  "Files or directories that indicate the root of a project."
-  :type '(repeat string)
-  :group 'project)
+  "Files or directories that indicate the root of a project.")
 
 
 (defun bg/project-root-p (path)
@@ -248,19 +242,16 @@
 (use-package project
   :straight (:type built-in)
   :demand t
-  :commands (project-root project-current)
   :bind (:map project-prefix-map ("m" . magit-project-status))
   :config
-  (setq project-find-functions (nconc project-find-functions (list #'bg/project-find-root)))
+  (add-hook 'project-find-functions #'bg/project-find-root 90)
   (add-to-list 'project-switch-commands '(magit-project-status "Magit") t))
 
 
 (use-package python
   :straight (:type built-in)
   :mode ("\\.py\\'" . python-ts-mode)
-  :blackout "Π"
-  :config
-  (blackout 'python-ts-mode "Π"))
+  :blackout ((python-mode . "Π") (python-ts-mode . "Π")))
 
 
 (use-package paredit
@@ -280,8 +271,6 @@
         ("M-;" . nil)
         ("M-j" . paredit-newline))
   :hook ((clojure-mode . enable-paredit-mode)
-         (clojurescript-mode . enable-paredit-mode)
-         (clojurec-mode . enable-paredit-mode)
          (cider-repl-mode . enable-paredit-mode)
          (emacs-lisp-mode . enable-paredit-mode)
          (eval-expression-minibuffer-setup . enable-paredit-mode)
@@ -307,14 +296,14 @@
   :bind (("M-+" . tempel-complete) ;; Alternative tempel-expand
          ("M-*" . tempel-insert))
   :init
-  ;; Setup completion at point
-  (defun tempel-setup-capf ()
+  (defun bg/tempel-setup-capf ()
+    "Offer Tempel templates through `completion-at-point'."
     (setq-local completion-at-point-functions
                 (cons #'tempel-expand
                       completion-at-point-functions)))
   :hook
-  (prog-mode . tempel-setup-capf)
-  (text-mode . tempel-setup-capf))
+  (prog-mode . bg/tempel-setup-capf)
+  (text-mode . bg/tempel-setup-capf))
 
 
 (use-package json-ts-mode
@@ -501,21 +490,15 @@ Completion merges the server's candidates with the tree-sitter ones."
   ;; Instruct `auth-source` to look into ~/.emacs.d/ for secrets
   (with-eval-after-load 'auth-source
     (add-to-list 'auth-sources (expand-file-name "var/.authinfo" bg--local-dir)))
-  (defun bg/get-api-key (hostname)
-    "Return a function that retrieves the API key for the given HOSTNAME."
-    (lambda ()
-      (let ((secret (plist-get (car (auth-source-search :host hostname :user "apikey")) :secret)))
-        (when secret
-          (funcall secret)))))
   :config
-  (add-hook 'gptel-post-response-functions 'gptel-end-of-response)
+  (add-hook 'gptel-post-response-functions #'gptel-end-of-response)
   (setq gptel-model 'z-ai/glm-5.3-flash
         gptel-backend
         (gptel-make-openai "OpenRouter"
           :host "openrouter.ai"
           :endpoint "/api/v1/chat/completions"
           :stream t
-          :key (bg/get-api-key "openrouter.ai")
+          :key (lambda () (gptel-api-key-from-auth-source "openrouter.ai" "apikey"))
           :models '(z-ai/glm-5.3-flash
                     moonshotai/kimi-k3
                     minimax/minimax-m3.1-flash))))
@@ -758,7 +741,7 @@ MODE defaults to `major-mode'."
   (with-eval-after-load 'eglot
     (add-to-list 'eglot-server-programs
                  `((typst-ts-mode)
-                   "tinymist" "lsp" "--font-path" "/Users/bg/Library/Fonts/"))))
+                   "tinymist" "lsp" "--font-path" ,(expand-file-name "~/Library/Fonts/")))))
 
 
 (use-package jj-mode

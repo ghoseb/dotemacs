@@ -1,11 +1,6 @@
 ;;; utils.el  -*- lexical-binding: t; -*-
 
-(defun bg/kill-current-buffer ()
-  "Kill the current buffer, without confirmation."
-  (interactive)
-  (kill-buffer (current-buffer)))
-
-(global-set-key "\C-xk" 'bg/kill-current-buffer)
+(keymap-global-set "C-x k" #'kill-current-buffer)
 
 ;; Killing a buffer also closes a window that was split off to show it.
 (setq kill-buffer-quit-windows t)

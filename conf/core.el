@@ -224,11 +224,7 @@
 
 
 (use-package ctrlf
-  :bind (("C-s" . ctrlf-forward-default)
-         ("C-M-s" . ctrlf-forward-alternate)
-         ("C-r" . ctrlf-backward-default)
-         ("C-M-r" . ctrlf-backward-alternate))
-  :config (ctrlf-mode +1))
+  :hook (after-init . ctrlf-mode))
 
 
 (use-package blackout

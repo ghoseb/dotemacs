@@ -20,7 +20,7 @@
 
 (use-package cider
   :hook (clojure-mode . cider-mode)
-  :bind (("C-c C-l" . cider-repl-clear-buffer))
+  :bind (:map cider-repl-mode-map ("C-c C-l" . cider-repl-clear-buffer))
   :custom
   (nrepl-log-messages t)
   (cider-repl-display-in-current-window t)
@@ -39,6 +39,7 @@
   (cider-format-code-options '(("indents" ((".*" (("inner" 0)))))))
   (cider-auto-mode nil)
   (cider-prefer-local-resources t)
+  (cider-repl-use-pretty-printing nil)
   :config
   (defun cider-repl-type-for-buffer (&optional buffer)
     "Return the matching connection type (clj or cljs) for BUFFER.
@@ -52,7 +53,6 @@ For the REPL type use the function `cider-repl-type'."
        ((seq-some #'derived-mode-p '(clojure-ts-mode clojure-mode)) 'clj)
        (cider-repl-type))))
   ;; (defun cider--xref-backend () nil)
-  (cider-repl-toggle-pretty-printing)
   :custom-face
   (cider-test-success-face ((t ( :foreground ,(ef-themes-get-color-value 'bg-dim)
                                  :background ,(ef-themes-get-color-value 'green-warmer)))))

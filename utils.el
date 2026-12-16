@@ -41,7 +41,7 @@
   (with-current-buffer (get-buffer-create "*Welcome*")
     (setq truncate-lines t)
     (let* ((buffer-read-only)
-           (image-path "~/.emacs.d/images/emacs.svg")
+           (image-path (expand-file-name "images/emacs.svg" user-emacs-directory))
            ;; Target box: 40% of window pixel dimensions.
            (max-w   (floor (* 0.25 (window-pixel-width))))
            (max-h   (floor (* 0.25 (window-pixel-height))))
