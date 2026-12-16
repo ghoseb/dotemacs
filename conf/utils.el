@@ -99,9 +99,12 @@ Kill to end of line and copy the killed text to the `kill-ring'."
   :custom
   (centaur-tabs-style "bar")
   (centaur-tabs-set-bar 'left)
-  (centaur-tabs-set-close-button nil)
-  (centaur-tabs-close-button "×")
-  (centaur-tabs-height 28)
+  (centaur-tabs-set-close-button t)
+  ;; The bar is an image, which Emacs scales up with the font (x1.4 at
+  ;; 22pt).  The default height (`centaur-tabs-height' + 8) then makes
+  ;; it, and so the whole tab line, taller than a line of text.
+  (centaur-tabs-height 22)
+  (centaur-tabs-bar-height 19)
   (centaur-tabs-set-icons t)
   (centaur-tabs-gray-out-icons 'buffer)
   (centaur-tabs-cycle-scope 'tabs)
@@ -110,15 +113,31 @@ Kill to end of line and copy the killed text to the `kill-ring'."
   (centaur-tabs-plain-icons t)
   :config
   (centaur-tabs-headline-match)
-  (centaur-tabs-group-by-projectile-project)
-  (defun centaur-tabs-buffer-groups ()
+  (dolist (prefix '("*Async-native" "*help" "*Help"))
+    (add-to-list 'centaur-tabs-excluded-prefixes prefix t))
+
+  (defvar-local bg--centaur-tabs-project-group nil
+    "Cached (DIRECTORY . PROJECT-NAME) for `bg/centaur-tabs-buffer-groups'.")
+
+  (defun bg--centaur-tabs-project-group ()
+    "Return the name of the current buffer's project, or nil.
+Cached per buffer, since tabs regroup every buffer on each update."
+    (unless (equal (car bg--centaur-tabs-project-group) default-directory)
+      (setq bg--centaur-tabs-project-group
+            (cons default-directory
+                  (when-let* ((project (project-current)))
+                    (project-name project)))))
+    (cdr bg--centaur-tabs-project-group))
+
+  (defun bg/centaur-tabs-buffer-groups ()
+    "Return the tab group of the current buffer, as a list of one name."
     (list
      (cond
-      ((not (eq (file-remote-p (buffer-file-name)) nil))
+      ((and buffer-file-name (file-remote-p buffer-file-name))
        "Remote")
       ((derived-mode-p 'eshell-mode 'term-mode 'shell-mode 'ghostel-mode)
        "Term")
-      ((or (string-equal "*" (substring (buffer-name) 0 1))
+      ((or (string-prefix-p "*" (buffer-name))
            (memq major-mode '(magit-process-mode
                               magit-status-mode
                               magit-diff-mode
@@ -127,52 +146,17 @@ Kill to end of line and copy the killed text to the `kill-ring'."
                               magit-blob-mode
                               magit-blame-mode)))
        "Emacs")
+      ((bg--centaur-tabs-project-group))
       ((derived-mode-p 'prog-mode)
        "Editing")
       ((derived-mode-p 'dired-mode)
        "Dired")
-      ((memq major-mode '(helpful-mode
-                          help-mode))
-       "Help")
-      ((memq major-mode '(org-mode
-                          org-agenda-clockreport-mode
-                          org-src-mode
-                          org-agenda-mode
-                          org-beamer-mode
-                          org-indent-mode
-                          org-bullets-mode
-                          org-cdlatex-mode
-                          org-agenda-log-mode
-                          diary-mode))
+      ((memq major-mode '(org-mode diary-mode))
        "OrgMode")
       (t
        (centaur-tabs-get-group-name (current-buffer))))))
 
-  (defun centaur-tabs-hide-tab (x)
-    "Do no to show buffer X in tabs."
-    (let ((name (format "%s" x)))
-      (or
-       ;; Current window is not dedicated window.
-       (window-dedicated-p (selected-window))
-
-       ;; Buffer name not match below blacklist.
-       (string-prefix-p "*epc" name)
-       (string-prefix-p "*Compile-Log*" name)
-       (string-prefix-p "*Async-native" name)
-       (string-prefix-p "*lsp" name)
-       (string-prefix-p "*Flycheck" name)
-       (string-prefix-p "*tramp" name)
-       (string-prefix-p " *Mini" name)
-       (string-prefix-p "*help" name)
-       (string-prefix-p "*which-key*" name)
-       (string-prefix-p "*straight" name)
-       (string-prefix-p " *temp" name)
-       (string-prefix-p "*Help" name)
-       (string-prefix-p "*mybuf" name)
-
-       ;; Is not magit buffer.
-       (and (string-prefix-p "magit" name)
-            (not (file-name-extension name))))))
+  (setq centaur-tabs-buffer-groups-function #'bg/centaur-tabs-buffer-groups)
   :bind
   ("C-<prior>" . centaur-tabs-backward)
   ("C-<next>" . centaur-tabs-forward)
