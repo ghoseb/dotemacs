@@ -47,6 +47,9 @@
 
 (setq vc-follow-symlinks 'ask) ; restore default
 
+;; Emacs' own seq is newer than the ELPA one and is preloaded.
+(straight-use-package '(seq :type built-in))
+
 ;; install use-package
 (straight-use-package 'use-package)
 
