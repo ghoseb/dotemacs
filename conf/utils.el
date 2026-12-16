@@ -2,6 +2,15 @@
 
 (keymap-global-set "C-x k" #'kill-current-buffer)
 
+(defun bg/find-user-init-file ()
+  "Edit `user-init-file' in the selected window."
+  (interactive)
+  (unless user-init-file
+    (user-error "No init file was loaded in this session"))
+  (find-file user-init-file))
+
+(keymap-global-set "C-8" #'bg/find-user-init-file)
+
 ;; Killing a buffer also closes a window that was split off to show it.
 (setq kill-buffer-quit-windows t)
 
@@ -168,8 +177,7 @@ Cached per buffer, since tabs regroup every buffer on each update."
   ([remap kill-whole-line] . #'crux-kill-whole-line)
   ("s-r" . #'crux-recentf-find-file)
   ([(shift return)] . #'crux-smart-open-line)
-  ([remap move-beginning-of-line] . #'crux-move-beginning-of-line)
-  ("C-8" . #'crux-find-user-init-file))
+  ([remap move-beginning-of-line] . #'crux-move-beginning-of-line))
 
 (use-package keycast
   :commands bg/toggle-keycast
