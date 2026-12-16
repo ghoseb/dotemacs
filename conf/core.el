@@ -785,36 +785,32 @@ the default, and savehist persists it (it held ~/.emacs.d/tree-sitter)."
 (use-package treesit
   :straight (:type built-in)
   :demand t
+  :custom
+  ;; Use every tree-sitter mode Emacs ships.
+  (treesit-enabled-modes t)
   :config
   ;; First entry: grammars load from here, and `treesit-ensure-installed'
   ;; installs here (it uses the first writable directory in this list).
   (add-to-list 'treesit-extra-load-path bg--treesit-grammar-dir)
   ;; `treesit-install-language-grammar' ignores `treesit-extra-load-path' and
   ;; falls back to ~/.emacs.d/tree-sitter/, both for M-x and for callers such
-  ;; as treesit-auto and zig-ts-install-grammars that pass no OUT-DIR.
-  (advice-add #'treesit-install-language-grammar :around #'bg--treesit-install-to-grammar-dir))
-
-
-(use-package treesit-auto
-  :demand t
-  :custom
-  (treesit-auto-install 'prompt)
-  :config
-  (treesit-auto-add-to-auto-mode-alist 'all)
-  ;; Neither Emacs nor treesit-auto map the ES module / CommonJS variants.
+  ;; as zig-ts-install-grammars that pass no OUT-DIR.
+  (advice-add #'treesit-install-language-grammar :around #'bg--treesit-install-to-grammar-dir)
+  ;; Offer to install a missing grammar, into the directory above.
+  ;; no-littering changes `ask' to `ask-dir' when treesit loads, which also
+  ;; prompts for a directory.
+  (setq treesit-auto-install-grammar 'ask)
+  ;; Plain `html-ts-mode' rather than `mhtml-ts-mode', and remaps Emacs
+  ;; doesn't make.
+  (dolist (remap '((mhtml-mode . html-ts-mode)
+                   (sgml-mode . html-ts-mode)
+                   (js-mode . js-ts-mode)))
+    (add-to-list 'major-mode-remap-alist remap))
+  ;; Extensions Emacs doesn't map.
+  (add-to-list 'auto-mode-alist '("\\.jsonc\\'" . json-ts-mode))
   (add-to-list 'auto-mode-alist '("\\.[cm]js\\'" . js-ts-mode))
-  (add-to-list 'auto-mode-alist '("\\.[cm]ts\\'" . typescript-ts-mode))
-  (global-treesit-auto-mode)
-  ;; treesit-auto--build-major-mode-remap-alist probes every installed grammar
-  ;; via treesit-language-available-p on every find-file. The result is static
-  ;; at runtime so cache it after the first call.
-  (defvar bg--treesit-auto-remap-cache nil)
-  (advice-add #'treesit-auto--set-major-remap :override
-              (lambda (&rest _)
-                (unless bg--treesit-auto-remap-cache
-                  (setq bg--treesit-auto-remap-cache
-                        (treesit-auto--build-major-mode-remap-alist)))
-                (setq-local major-mode-remap-alist bg--treesit-auto-remap-cache))))
+  (add-to-list 'auto-mode-alist '("\\.[cm]ts\\'" . typescript-ts-mode)))
+
 
 (use-package server
   :straight (:type built-in)
