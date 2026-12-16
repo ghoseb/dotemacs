@@ -105,8 +105,8 @@
 
   (defun bg/org-present-prepare-slide (buffer-name heading)
     (org-overview)
-    (org-show-entry)
-    (org-show-children))
+    (org-fold-show-entry)
+    (org-fold-show-children))
   :hook
   (org-present-mode . bg/org-present-start)
   (org-present-mode-quit . bg/org-present-end)

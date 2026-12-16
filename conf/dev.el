@@ -40,15 +40,16 @@
   :custom
   (magit-display-buffer-function #'magit-display-buffer-same-window-except-diff-v1)
   (magit-diff-refine-hunk t)
-  (git-commit-fill-column 72)
-  (magit-diff-refine-hunk t)
   (magit-section-highlight-hook nil)
   (magit-define-global-key-bindings nil)
-  (magit-log-arguments '("--graph" "--decorate" "--color"))
   :config
   (dolist (face '(magit-hash magit-blame-hash))
     (set-face-attribute face nil :family bg--monaspace-keyword-font))
-  (add-hook 'git-commit-setup-hook (lambda () (corfu-mode -1)))
+  (defun bg/git-commit-setup ()
+    "Wrap commit messages at 72 columns and turn off Corfu."
+    (setq-local fill-column 72)
+    (corfu-mode -1))
+  (add-hook 'git-commit-setup-hook #'bg/git-commit-setup)
   :bind
   ("C-x g" . magit-status))
 
@@ -150,18 +151,6 @@
   (eglot-connect-timeout 120)
   :custom-face
   (eglot-inlay-hint-face  ((t (:inherit shadow :weight semi-light :height 0.8)))))
-
-
-;; NOTE: This is for making LSP faster.
-;; `cargo install emacs-lsp-booster`
-(use-package eglot-booster
-  :disabled t
-  :straight (eglot-booster :type git
-                           :host github
-                           :repo "jdtsmith/eglot-booster"
-                           :branch "main")
-  :after eglot
-  :config (eglot-booster-mode))
 
 
 (use-package markdown-mode
@@ -274,26 +263,6 @@
   (blackout 'python-ts-mode "Π"))
 
 
-(use-package pet
-  :disabled t
-  :commands (pet-mode)
-  :init
-  (add-hook 'python-base-mode-hook 'pet-mode -10)
-  (add-hook 'python-mode-hook
-            (lambda ()
-              (setq-local python-shell-interpreter (pet-executable-find "python")
-                          python-shell-virtualenv-root (pet-virtualenv-root))
-              (pet-eglot-setup)
-              (pet-flycheck-setup))))
-
-
-(use-package combobulate
-  :disabled t
-  :custom
-  (combobulate-key-prefix "C-c o")
-  :hook (python-ts-mode . combobulate-mode))
-
-
 (use-package paredit
   :blackout t
   :bind
@@ -316,18 +285,7 @@
          (cider-repl-mode . enable-paredit-mode)
          (emacs-lisp-mode . enable-paredit-mode)
          (eval-expression-minibuffer-setup . enable-paredit-mode)
-         (lisp-interaction-mode . enable-paredit-mode))
-  :config
-  (show-paren-mode t))
-
-
-(use-package parinfer-rust-mode
-  :disabled t
-  :hook ((emacs-lisp-mode . parinfer-rust-mode)
-         (lisp-interaction-mode . parinfer-rust-mode)
-         (eval-expression-minibuffer-setup . parinfer-rust-mode))
-  :custom
-  (parinfer-rust-library "~/.emacs.d/.local/var/parinfer-rust/libparinfer_rust.dylib"))
+         (lisp-interaction-mode . enable-paredit-mode)))
 
 
 (use-package sql-indent
@@ -357,15 +315,6 @@
   :hook
   (prog-mode . tempel-setup-capf)
   (text-mode . tempel-setup-capf))
-
-
-(use-package jsonian
-  :disabled t
-  :straight (jsonian :type git
-                     :host github
-                     :repo "iwahbe/jsonian"
-                     :branch "main")
-  :mode ("\\.json\\'" . jsonian-mode))
 
 
 (use-package json-ts-mode

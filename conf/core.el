@@ -271,7 +271,6 @@
   (corfu-auto t)
   (corfu-count 9)
   (corfu-on-exact-match 'quit)
-  (corfu-preselect-first t)
   (corfu-quit-at-boundary 'separator)
   (corfu-preview-current 'insert)
   (corfu-separator ?\s)
@@ -363,17 +362,6 @@
   :after (treemacs magit)
   :demand t)
 
-(use-package whitespace
-  :disabled t
-  :commands (whitespace-mode)
-  :hook ((prog-mode . whitespace-mode)
-         (text-mode . whitespace-mode)
-         (before-save . whitespace-cleanup))
-  :config
-  (setq whitespace-line-column 115)
-  (setq whitespace-style '(face tabs empty trailing lines-tail)))
-
-
 (use-package multiple-cursors
   :bind
   (("C-M-s-. C-M-s-." . mc/edit-lines)
@@ -393,9 +381,7 @@
 (use-package saveplace
   :straight (:type built-in)
   :init
-  (save-place-mode 1)
-  :config
-  (setq-default save-place t))
+  (save-place-mode 1))
 
 
 (use-package savehist
@@ -475,24 +461,6 @@
   :commands (casual-avy-tmenu)
   :bind
   ("M-g M-i" . casual-avy-tmenu))
-
-
-(use-package outline-indent
-  :disabled t
-  :commands (outline-indent-minor-mode)
-  :hook ((prog-mode . outline-indent-minor-mode))
-  :bind-keymap ("C-c f" . bg--outline-indent-keymap)
-  :init
-  (defvar-keymap bg--outline-indent-keymap
-    :doc "Prefix map for Outline Indent Mode"
-    "c" `("Close fold" . ,#'outline-indent-close-fold)
-    "o" `("Open fold". ,#'outline-indent-open-fold)
-    "O" `("Open fold recursive" . ,#'outline-indent-open-fold-rec)
-    "M-c" `("Close all folds" . ,#'outline-indent-close-folds)
-    "M-o" `("Open all folds" . ,#'outline-indent-open-folds))
-  :custom
-  (outline-blank-line t)
-  (outline-indent-ellipsis " ↘ "))
 
 
 (use-package pulsar
