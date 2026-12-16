@@ -130,7 +130,7 @@
 (use-package prescient
   :demand t
   :custom
-  (prescient-filter-method '(literal initialism prefix regexp fuzzy))
+  (prescient-filter-method '(literal initialism prefix regexp))
   (prescient-history-length 1000)
   (prescient-use-char-folding t)
   (prescient-use-case-folding 'smart)
