@@ -524,7 +524,7 @@ Completion merges the server's candidates with the tree-sitter ones."
              :repo "konrad1977/flycheck-overlay"))
 
 
-(use-package hl-column-mode
+(use-package hl-column
   :straight (hl-column-mode
              :type git
              :host codeberg
@@ -532,7 +532,7 @@ Completion merges the server's candidates with the tree-sitter ones."
   :after ef-themes
   :custom-face
   (hl-column ((t (:background ,(ef-themes-get-color-value 'bg-alt)))))
-  :commands (global-hl-column-mode))
+  :commands (hl-column-mode global-hl-column-mode))
 
 
 (use-package treesit-fold
