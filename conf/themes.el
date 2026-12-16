@@ -234,8 +234,3 @@ Runs after fontaine preset changes and theme loads so overrides survive both."
   (zoom-ignored-major-modes '(dired-mode markdown-mode magit-mode))
   (zoom-ignored-buffer-names '("*wclock*"))
   (zoom-size #'size-callback))
-
-
-(use-package hide-mode-line
-  :hook
-  (treemacs-mode . hide-mode-line-mode))

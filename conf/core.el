@@ -325,6 +325,7 @@
   (treemacs-indentation 1)
   (treemacs-persist-file (expand-file-name "treemacs-persist" no-littering-var-directory))
   (treemacs-recenter-after-project-expand 'on-distance)
+  (treemacs-user-mode-line-format 'none)
   (treemacs-wide-toggle-width 60)
   (treemacs-width 30)
   :config
